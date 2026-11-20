@@ -164,6 +164,9 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Noto Sans KR', 'Malgun G
 .btn-save { flex: 1; padding: 16px; background: var(--green); color: white; border: none; border-radius: var(--radius); font-size: 18px; font-weight: 700; cursor: pointer; transition: background 0.15s; letter-spacing: 0.5px; }
 .btn-save:active { background: var(--green-dark); transform: scale(0.98); }
 .btn-save:disabled { background: var(--gray-text); cursor: not-allowed; }
+.btn-upload { background: #1565C0; }
+.btn-upload:active { background: #0D47A1; }
+.btn-upload:disabled { background: var(--gray-text); }
 .btn-reset { padding: 16px 20px; background: var(--white); color: var(--text-sub); border: 2px solid var(--gray-border); border-radius: var(--radius); font-size: 16px; font-weight: 700; cursor: pointer; }
 
 /* 토스트 - 크고 잘 보이게 */
@@ -417,8 +420,11 @@ body.dark-mode #tab-tree table td:first-child {
 
 <!-- 오프라인 배너 -->
 <div class="offline-banner" id="offline-banner">
-  📵 오프라인 상태 — 데이터는 기기에 저장됩니다. 인터넷 연결 시 자동 업로드됩니다.
+  📵 오프라인 상태 — 데이터는 기기에 저장됩니다. 인터넷이 연결되면 저장 후 '업로드' 버튼을 눌러주세요.
 </div>
+
+<!-- 미업로드 알림 (모든 탭에서 보임) -->
+<div id="pending-bar" onclick="switchTab('tab-list', document.querySelectorAll('.nav-btn')[3])" style="display:none;background:#FFF3E0;color:#B35A00;font-weight:700;font-size:15px;text-align:center;padding:10px 12px;cursor:pointer;border-bottom:1px solid #FFCC80;"></div>
 
 <!-- 홈 화면 추가 안내 배너 -->
 <div class="install-banner hide" id="install-banner">
@@ -970,6 +976,11 @@ body.dark-mode #tab-tree table td:first-child {
     </div>
   </div>
 
+  <div id="upload-controls" style="display:flex;gap:8px;margin-bottom:10px;">
+    <button id="upload-all-btn" onclick="uploadAll()" style="flex:1;padding:13px;background:#1565C0;color:white;border:none;border-radius:var(--radius-sm);font-size:15px;font-weight:700;cursor:pointer;">📤 전체 업로드 (0건)</button>
+    <button id="upload-stop-btn" onclick="stopUpload()" style="display:none;padding:13px 16px;background:#C0392B;color:white;border:none;border-radius:var(--radius-sm);font-size:15px;font-weight:700;cursor:pointer;">⛔ 중지</button>
+  </div>
+
   <div id="records-list">
     <div class="empty-state">
       <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>
@@ -1175,9 +1186,15 @@ function ensureHeader(sheet, header) {
 // =============================================
 // 메인 진입점
 // =============================================
+// 앱 전용 통행증 — HTML 쪽 APP_ACCESS_TOKEN 값과 정확히 같아야 함.
+// 이 값을 바꾸고 싶으면 이 줄과 HTML의 APP_ACCESS_TOKEN을 동시에 같은 값으로 바꿔서 재배포할 것.
+const APP_ACCESS_TOKEN = 'wm-bc67eb4defede22a0066f214bbcd9996771ce13b6ef2dae6';
+// 잠금 대기 최대 시간(밀리초) — 이 시간 동안 다른 요청 때문에 못 들어가면 error를 돌려줌
+const LOCK_WAIT_MS = 25000;
+
 function doPost(e) {
   // CORS 허용
-  const output = (obj) => ContentService
+  const output = (obj) =&gt; ContentService
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 
@@ -1190,6 +1207,12 @@ function doPost(e) {
     } catch (_) {
       try { payload = JSON.parse(e.parameter.data || '{}'); }
       catch (__) { return output({ status: 'error', message: 'parse failed' }); }
+    }
+
+    // 토큰 검증 — 앱을 거치지 않은 요청(URL을 직접 알아내 임의로 보낸 요청)은 여기서 전부 차단.
+    // 시트를 덮어쓰거나 지우는 로직에 도달하기 전에 반드시 먼저 확인해야 함.
+    if (payload.token !== APP_ACCESS_TOKEN) {
+      return output({ status: 'error', message: '인증 실패: 허용되지 않은 요청입니다.' });
     }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1214,60 +1237,106 @@ function doPost(e) {
 }
 
 // =============================================
-// 입지토양 저장
+// 잠금 — 여러 팀/여러 요청이 동시에 와도 시트·폴더를 건드리는 짧은 구간은 한 번에 하나씩만 실행
+// (잠금을 못 잡으면 예외 → doPost가 error를 돌려주고, 앱은 '실패'로 처리하므로 저장목록에서 재업로드하면 됨)
 // =============================================
-function handleSoil(ss, row) {
-  const sheet = ss.getSheetByName(SOIL_SHEET) || ss.insertSheet(SOIL_SHEET);
-  ensureHeader(sheet, SOIL_HEADER);
-
-  const plotNo = row[2];
-  const data = sheet.getDataRange().getValues();
-  let targetRow = -1;
-  for (let i = 1; i < data.length; i++) {
-    if (data[i][2] == plotNo) { targetRow = i + 1; break; }
+function withLock(fn) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_WAIT_MS);
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
   }
-  if (targetRow > 0) {
-    sheet.getRange(targetRow, 1, 1, row.length).setValues([row]);
-  } else {
-    sheet.appendRow(row);
-  }
-  return { status: 'ok', sheet: SOIL_SHEET };
 }
 
 // =============================================
-// 임목조사 저장 (조사지번호 기준 덮어쓰기)
+// 입지토양 저장
+// =============================================
+function handleSoil(ss, row) {
+  return withLock(function() {
+    const sheet = ss.getSheetByName(SOIL_SHEET) || ss.insertSheet(SOIL_SHEET);
+    ensureHeader(sheet, SOIL_HEADER);
+
+    const plotNo = row[2];
+    const data = sheet.getDataRange().getValues();
+    let targetRow = -1;
+    for (let i = 1; i &lt; data.length; i++) {
+      if (data[i][2] == plotNo) { targetRow = i + 1; break; }
+    }
+    if (targetRow &gt; 0) {
+      sheet.getRange(targetRow, 1, 1, row.length).setValues([row]);
+    } else {
+      sheet.appendRow(row);
+    }
+    return { status: 'ok', sheet: SOIL_SHEET };
+  });
+}
+
+// =============================================
+// 임목조사 저장 (조사지번호 기준 덮어쓰기) — 잠금 안에서 '지우기 → 한 번에 쓰기'를 끝까지 처리
 // =============================================
 function handleTree(ss, rows, overwrite) {
   if (!rows || rows.length === 0) return { status: 'ok', message: 'no tree data' };
-  const sheet = ss.getSheetByName(TREE_SHEET) || ss.insertSheet(TREE_SHEET);
-  ensureHeader(sheet, TREE_HEADER);
+  return withLock(function() {
+    const sheet = ss.getSheetByName(TREE_SHEET) || ss.insertSheet(TREE_SHEET);
+    ensureHeader(sheet, TREE_HEADER);
 
-  const plotNo = rows[0][2];
-  const data = sheet.getDataRange().getValues();
+    const plotNo = rows[0][2];
+    const data = sheet.getDataRange().getValues();
 
-  // 기존 행 존재 여부 확인
-  const existingRows = [];
-  for (let i = data.length - 1; i >= 1; i--) {
-    if (data[i][2] == plotNo) existingRows.push(i + 1);
-  }
+    // 이 조사지의 기존 행 번호 (위에서 아래 순서)
+    const existingRows = [];
+    for (let i = 1; i &lt; data.length; i++) {
+      if (data[i][2] == plotNo) existingRows.push(i + 1);
+    }
 
-  // overwrite 플래그가 false이고 기존 행이 있으면 중복 알림 반환
-  if (existingRows.length > 0 && overwrite === false) {
-    return { status: 'duplicate', sheet: TREE_SHEET, plotNo: plotNo, count: existingRows.length };
-  }
+    if (existingRows.length &gt; 0 &amp;&amp; overwrite === false) {
+      return { status: 'duplicate', sheet: TREE_SHEET, plotNo: plotNo, count: existingRows.length };
+    }
 
-  // 기존 행 삭제 후 새로 추가
-  existingRows.forEach(r => sheet.deleteRow(r));
-  rows.forEach(r => sheet.appendRow(r));
-  return { status: 'ok', sheet: TREE_SHEET, count: rows.length, overwritten: existingRows.length > 0 };
+    // 기존 행 삭제 — 연속된 덩어리 단위로, 아래쪽부터 (위쪽 행 번호가 밀리지 않게)
+    let end = existingRows.length - 1;
+    while (end &gt;= 0) {
+      let start = end;
+      while (start &gt; 0 &amp;&amp; existingRows[start - 1] === existingRows[start] - 1) start--;
+      sheet.deleteRows(existingRows[start], end - start + 1);
+      end = start - 1;
+    }
+
+    // 새 행을 한 번에 기록 (시트 행 수가 모자라면 먼저 늘림)
+    const startRow = sheet.getLastRow() + 1;
+    const needRows = startRow + rows.length - 1;
+    if (sheet.getMaxRows() &lt; needRows) {
+      sheet.insertRowsAfter(sheet.getMaxRows(), needRows - sheet.getMaxRows());
+    }
+    sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
+    return { status: 'ok', sheet: TREE_SHEET, count: rows.length, overwritten: existingRows.length &gt; 0 };
+  });
 }
 
 // =============================================
 // 사진 Drive 저장 (파일명 기준 덮어쓰기)
+//  1) 폴더를 찾고 → 2) 새 파일을 먼저 만들고(오래 걸리는 부분, 잠금 밖)
+//  3) 짧은 잠금 안에서 같은 이름 파일 중 가장 늦게 만든 1개만 남기고 정리 + 사진목록 시트 기록
+//  → 새 사진 저장이 실패해도 기존 사진이 먼저 지워지지 않고, 요청이 겹쳐도 같은 이름 파일은 항상 1개만 남음
 // =============================================
+function newestOnly(folder, filename) {
+  const it = folder.getFilesByName(filename);
+  const all = [];
+  while (it.hasNext()) all.push(it.next());
+  if (all.length === 1) return all[0];   // 보통의 경우(1개뿐)는 날짜 비교 없이 바로 끝 — 잠금 시간을 줄임
+  let winner = all[0];
+  all.forEach(function(f) {
+    const a = f.getDateCreated().getTime(), b = winner.getDateCreated().getTime();
+    if (a &gt; b || (a === b &amp;&amp; f.getId() &gt; winner.getId())) winner = f;
+  });
+  all.forEach(function(f) { if (f.getId() !== winner.getId()) f.setTrashed(true); });
+  return winner;
+}
+
 function handlePhoto(ss, payload) {
   try {
-    // folderId 검증
     if (!payload.folderId) {
       return { status: 'error', message: 'Drive 폴더 ID가 없습니다. 설정탭에서 확인해주세요.' };
     }
@@ -1275,7 +1344,6 @@ function handlePhoto(ss, payload) {
       return { status: 'error', message: '사진 데이터가 비어있습니다: ' + payload.filename };
     }
 
-    // 드라이브 폴더 생성/접근
     let folder;
     try {
       folder = getDriveFolder(payload.folderId, payload.plotNo, payload.teamCode, payload.weekCode);
@@ -1283,18 +1351,13 @@ function handlePhoto(ss, payload) {
       return { status: 'error', message: '폴더 접근 실패: ' + folderErr.message };
     }
 
-    // blob 생성
     const blob = Utilities.newBlob(
       Utilities.base64Decode(payload.base64),
       'image/jpeg',
       payload.filename
     );
 
-    // 드라이브에 같은 파일명 있으면 덮어쓰기
-    const existing = folder.getFilesByName(payload.filename);
-    if (existing.hasNext()) existing.next().setTrashed(true);
-
-    // 파일 생성 — 실패 시 에러 반환
+    // 새 파일 먼저 생성 (잠금 밖)
     let file;
     try {
       file = folder.createFile(blob);
@@ -1303,39 +1366,41 @@ function handlePhoto(ss, payload) {
       return { status: 'error', message: '드라이브 저장 실패: ' + fileErr.message };
     }
 
-    // 파일 URL 확인
-    const fileUrl = file.getUrl();
-    if (!fileUrl) {
-      return { status: 'error', message: '파일 URL 획득 실패: ' + payload.filename };
-    }
-
-    // 사진목록 시트 기록
-    try {
-      const sheet = ss.getSheetByName(PHOTO_SHEET) || ss.insertSheet(PHOTO_SHEET);
-      ensureHeader(sheet, PHOTO_HEADER);
-      const sheetData = sheet.getDataRange().getValues();
-      let existingSheetRow = -1;
-      for (let i = 1; i < sheetData.length; i++) {
-        if (sheetData[i][2] == payload.filename) { existingSheetRow = i + 1; break; }
+    // 정리 + 시트 기록 (짧은 잠금)
+    return withLock(function() {
+      const winner = newestOnly(folder, payload.filename);
+      const fileUrl = winner.getUrl();
+      if (!fileUrl) {
+        return { status: 'error', message: '파일 URL 획득 실패: ' + payload.filename };
       }
-      const newRow = [
-        payload.plotNo,
-        payload.teamCode,
-        payload.filename,
-        fileUrl,
-        new Date().toLocaleString('ko-KR')
-      ];
-      if (existingSheetRow > 0) {
-        sheet.getRange(existingSheetRow, 1, 1, newRow.length).setValues([newRow]);
-      } else {
-        sheet.appendRow(newRow);
+      try {
+        const sheet = ss.getSheetByName(PHOTO_SHEET) || ss.insertSheet(PHOTO_SHEET);
+        ensureHeader(sheet, PHOTO_HEADER);
+        const lastRow = sheet.getLastRow();
+        let existingSheetRow = -1;
+        if (lastRow &gt; 1) {
+          const names = sheet.getRange(2, 3, lastRow - 1, 1).getValues();
+          for (let i = 0; i &lt; names.length; i++) {
+            if (names[i][0] == payload.filename) { existingSheetRow = i + 2; break; }
+          }
+        }
+        const newRow = [
+          payload.plotNo,
+          payload.teamCode,
+          payload.filename,
+          fileUrl,
+          new Date().toLocaleString('ko-KR')
+        ];
+        if (existingSheetRow &gt; 0) {
+          sheet.getRange(existingSheetRow, 1, 1, newRow.length).setValues([newRow]);
+        } else {
+          sheet.appendRow(newRow);
+        }
+      } catch(sheetErr) {
+        return { status: 'warn', url: fileUrl, message: '드라이브 저장 성공, 시트 기록 실패: ' + sheetErr.message };
       }
-    } catch(sheetErr) {
-      // 시트 기록 실패해도 드라이브엔 저장됐으므로 경고로 처리
-      return { status: 'warn', url: fileUrl, message: '드라이브 저장 성공, 시트 기록 실패: ' + sheetErr.message };
-    }
-
-    return { status: 'ok', url: fileUrl };
+      return { status: 'ok', url: fileUrl };
+    });
 
   } catch(e) {
     return { status: 'error', message: '사진 업로드 중 오류: ' + e.message };
@@ -1352,7 +1417,7 @@ function handlePhotoCheck(ss, payload) {
 }
 
 // =============================================
-// Drive 폴더 구조: 루트 > 주차 > 팀코드 > 조사지번호
+// Drive 폴더 구조: 루트 &gt; 주차 &gt; 팀코드 &gt; 조사지번호
 // =============================================
 function getDriveFolder(folderId, plotNo, teamCode, weekCode) {
   if (!folderId) throw new Error('Drive 폴더 ID가 전달되지 않았습니다. HTML 설정탭에서 Google Drive 폴더 ID를 확인해주세요.');
@@ -1362,27 +1427,27 @@ function getDriveFolder(folderId, plotNo, teamCode, weekCode) {
   return getOrCreateFolder(teamFolder, plotNo || '미지정조사지');
 }
 
-function getOrCreateFolder(parent, name) {
-  // 같은 이름 폴더 모두 조회 — 중복 폴더 있으면 빈 것 제거 후 첫 번째 사용
+// 같은 이름 폴더가 이미 여럿 있어도(과거에 생긴 것) 아무것도 지우지 않고, 항상 같은 폴더(가장 먼저 만든 것)를 고름
+function findFolder(parent, name) {
   const iter = parent.getFoldersByName(name);
   let target = null;
-  const extras = [];
   while (iter.hasNext()) {
     const f = iter.next();
-    if (target === null) {
-      target = f;
-    } else {
-      extras.push(f); // 중복 폴더 수집
-    }
+    if (target === null) { target = f; continue; }
+    const a = f.getDateCreated().getTime(), b = target.getDateCreated().getTime();
+    if (a &lt; b || (a === b &amp;&amp; f.getId() &lt; target.getId())) target = f;
   }
-  // 중복 폴더: 파일 없는 것만 휴지통으로 이동
-  extras.forEach(function(f) {
-    try {
-      if (f.getFiles().hasNext() === false) f.setTrashed(true);
-    } catch(e) {}
+  return target;
+}
+
+function getOrCreateFolder(parent, name) {
+  const found = findFolder(parent, name);
+  if (found !== null) return found;          // 이미 있으면 잠금 없이 바로 사용 (대부분의 경우)
+  // 없을 때만 잠금 안에서 다시 확인 후 생성 → 두 팀이 동시에 처음 만들어도 폴더는 1개만 생김
+  return withLock(function() {
+    const again = findFolder(parent, name);
+    return again !== null ? again : parent.createFolder(name);
   });
-  // 없으면 새로 생성
-  return target !== null ? target : parent.createFolder(name);
 }
 
 // =============================================
@@ -1397,7 +1462,7 @@ function doGet(e) {
     if (!sheet) return json({ teams: [] });
     const data = sheet.getDataRange().getValues();
     const teams = [...new Set(
-      data.slice(1).map(r => (r[6] || '').toString().trim()).filter(Boolean)
+      data.slice(1).map(r =&gt; (r[6] || '').toString().trim()).filter(Boolean)
     )];
     return json({ teams });
   }
@@ -1406,9 +1471,9 @@ function doGet(e) {
   if (action === 'getCompletedPlots') {
     const soilSh = ss.getSheetByName(SOIL_SHEET);
     const completed = [];
-    if (soilSh && soilSh.getLastRow() > 1) {
+    if (soilSh &amp;&amp; soilSh.getLastRow() &gt; 1) {
       const rows = soilSh.getDataRange().getValues();
-      rows.slice(1).forEach(r => {
+      rows.slice(1).forEach(r =&gt; {
         const pn = (r[2] || '').toString().trim();
         if (pn) completed.push(pn);
       });
@@ -1425,17 +1490,17 @@ function doGet(e) {
     // 현장조사(입지 및 토양) 시트에서 업로드된 조사지번호 목록 추출
     const soilSheetForCheck = ss.getSheetByName(SOIL_SHEET);
     const uploadedPlotNos = new Set();
-    if (soilSheetForCheck && soilSheetForCheck.getLastRow() > 1) {
+    if (soilSheetForCheck &amp;&amp; soilSheetForCheck.getLastRow() &gt; 1) {
       const soilData = soilSheetForCheck.getDataRange().getValues();
-      soilData.slice(1).forEach(r => {
+      soilData.slice(1).forEach(r =&gt; {
         const pn = (r[2] || '').toString().trim();
         if (pn) uploadedPlotNos.add(pn);
       });
     }
 
     const plots = data.slice(1)
-      .filter(r => r[6] == team && (r[8] || '').toString().trim() === '')
-      .map(r => ({
+      .filter(r =&gt; r[6] == team &amp;&amp; (r[8] || '').toString().trim() === '')
+      .map(r =&gt; ({
         basin:     r[0],
         basinCode: r[1],
         plotNo:    r[2].toString().trim(),
@@ -1461,7 +1526,7 @@ function doGet(e) {
     const soilSheet = ss.getSheetByName(SOIL_SHEET);
     if (soilSheet) {
       const soilData = soilSheet.getDataRange().getValues();
-      for (let i = 1; i < soilData.length; i++) {
+      for (let i = 1; i &lt; soilData.length; i++) {
         if (soilData[i][2] == plotNo) {
           result.soilRow = soilData[i];
           break;
@@ -1474,14 +1539,14 @@ function doGet(e) {
     if (treeSheet) {
       const treeData = treeSheet.getDataRange().getValues();
       result.treeRows = [];
-      for (let i = 1; i < treeData.length; i++) {
+      for (let i = 1; i &lt; treeData.length; i++) {
         if (treeData[i][2] == plotNo) {
           result.treeRows.push(treeData[i]);
         }
       }
     }
 
-    if (!result.soilRow && result.treeRows && result.treeRows.length === 0) {
+    if (!result.soilRow &amp;&amp; result.treeRows &amp;&amp; result.treeRows.length === 0) {
       return json({ error: '데이터 없음', plotNo });
     }
     return json({ status: 'ok', ...result });
@@ -1560,20 +1625,82 @@ function json(obj) {
 <!-- 저장 버튼 -->
 <div class="save-bar">
   <button class="btn-reset" onclick="resetForm()">초기화</button>
-  <button class="btn-save" onclick="saveData()" id="save-btn">저장 및 업로드</button>
+  <button class="btn-save" onclick="saveData()" id="save-btn">저장</button>
+  <button class="btn-save btn-upload" onclick="uploadCurrent()" id="upload-btn" disabled>업로드</button>
 </div>
 
 <script>
 // ====== ★ 관리자 설정 (여기만 수정하면 전체 적용) ======
 const MASTER_SCRIPT_URL   = 'https://script.google.com/macros/s/AKfycbzpx33WGdJr52Z1d9c_n5zgtN6L76FyJ4MoueM8wl2fxANVtL5wVgM4VSgWHOOq1dGz/exec';
 const MASTER_DRIVE_FOLDER = '1p4YEtBtK0MqNYNzHFUTCw24I4pMH_FmA';
+// 앱 전용 통행증 — 이 앱을 거치지 않고(예: URL을 직접 알아내 요청을 보내는 경우) 시트를 수정/삭제하는 것을 막기 위한 값.
+// Apps Script 쪽에서도 이 값과 정확히 같은 문자열을 검사하도록 설정해야 함 (아래 "설정" 탭 참고코드 참고).
+const APP_ACCESS_TOKEN = 'wm-bc67eb4defede22a0066f214bbcd9996771ce13b6ef2dae6';
 // =====================================================
 
 // ====== 전역 상태 ======
 let currentTab = 'tab-soil';
 let treeRowCount = 0;
 let photoData = {};
-let _isUploading = false; // 업로드 중 중복 방지 플래그
+let _isUploading = false; // (예전 자동 재업로드용 — 현재는 사용하지 않음)
+// ====== 저장 / 업로드 분리 상태 ======
+let _saveBusy = false;         // 저장 처리 중 (ZIP 만드는 동안) 중복 클릭 방지
+let _uploadBusy = false;       // 업로드 진행 중 (한 번에 하나만)
+let _uploadingPlot = null;     // 지금 업로드 중인 조사지번호
+let _stopRequested = false;    // 중지 버튼
+let _cleanSavedPlot = null;    // '저장 직후, 이후 수정 없음' 상태인 조사지번호 (이때만 업로드 버튼 활성화)
+const PROBE_TIMEOUT_MS = 3000; // 업로드 전 신호 확인 제한시간
+
+function pendingRecords() {
+  return JSON.parse(localStorage.getItem('survey_records') || '[]').filter(r => !r.synced);
+}
+function hasPendingLocal(plotNo) {
+  return pendingRecords().some(r => r.plotNo === plotNo);
+}
+// 저장 후 화면에서 무엇이든 고치면 업로드 버튼을 다시 잠가서 "저장 안 된 내용"이 올라가는 일을 막음
+function markFormDirty() {
+  if (_cleanSavedPlot) { _cleanSavedPlot = null; updateUploadBtn(); }
+}
+['input', 'change'].forEach(function(evt) {
+  document.addEventListener(evt, function(e) {
+    const t = e.target;
+    if (t && t.closest && t.closest('#tab-soil, #tab-tree, #tab-photo')) markFormDirty();
+  }, true);
+});
+function updatePendingBar() {
+  const bar = document.getElementById('pending-bar');
+  if (!bar) return;
+  const n = pendingRecords().length;
+  if (n > 0) { bar.style.display = 'block'; bar.textContent = '📤 미업로드 ' + n + '건 — 눌러서 저장목록에서 업로드하세요'; }
+  else { bar.style.display = 'none'; }
+}
+function updateUploadBtn() {
+  const btn = document.getElementById('upload-btn');
+  if (!btn) return;
+  const cur = (document.getElementById('soil-plot-no') || {}).value || '';
+  const hasPending = cur && hasPendingLocal(cur);
+  const ok = !!_cleanSavedPlot && _cleanSavedPlot === cur && hasPending && !_uploadBusy;
+  btn.disabled = !ok;
+  if (_uploadBusy && _uploadingPlot === cur) btn.textContent = '업로드 중...';
+  else if (_uploadBusy) btn.textContent = '업로드 대기';
+  else btn.textContent = '업로드';
+}
+function updateListControls() {
+  const all = document.getElementById('upload-all-btn');
+  const stop = document.getElementById('upload-stop-btn');
+  if (!all || !stop) return;
+  const n = pendingRecords().length;
+  all.textContent = _uploadBusy ? '⏳ 업로드 진행 중...' : '📤 전체 업로드 (' + n + '건)';
+  all.disabled = _uploadBusy || n === 0;
+  all.style.opacity = all.disabled ? '0.5' : '1';
+  stop.style.display = _uploadBusy ? 'block' : 'none';
+}
+function stopUpload() {
+  if (!_uploadBusy) return;
+  _stopRequested = true;
+  showToast('⛔ 중지 요청 — 진행 중인 사진 1장이 끝나면 멈춥니다', 'info');
+}
+
 
 // ====== IndexedDB ======
 let _idb = null;
@@ -2116,8 +2243,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const latestPlotNo = latestKey ? latestKey.replace(DRAFT_KEY_PREFIX, '') : null;
   restoreDraft(latestPlotNo).then(restored => {
     if (restored) showToast('이전 작업 내용이 복원되었습니다', 'info');
-    // 복원 후 미완료 업로드 자동 처리
-    setTimeout(() => autoRetryUpload(), 2000);
+    // 자동재업로드는 더 이상 자동으로 실행하지 않음 — 신호 약한 곳에서 실행되면
+    // "저장 및 업로드" 버튼이 오래 잠겨서 다음 조사지 저장을 못 하게 되는 문제가 있었음.
+    // 이제 실패한 업로드는 저장목록의 "재업로드" 버튼을 눌러 사람이 직접 처리함.
     // 앱 시작 시 완료 목록 자동 갱신
     setTimeout(() => syncCompletedPlots(), 3000);
   });
@@ -2439,8 +2567,7 @@ function updateOnlineStatus() {
 }
 window.addEventListener('online', () => {
   updateOnlineStatus();
-  // 인터넷 연결 시 미완료 업로드 자동 처리
-  setTimeout(() => autoRetryUpload(), 1000);
+  // 자동재업로드는 더 이상 자동으로 실행하지 않음 (저장목록의 "재업로드" 버튼으로 수동 처리)
   setTimeout(() => syncCompletedPlots(), 1500);
 });
 window.addEventListener('offline', updateOnlineStatus);
@@ -2475,7 +2602,7 @@ async function syncCompletedPlots() {
     plots.forEach(p => {
       if (typeof p !== 'object') return;
       const wasDone = p.done === '완료' || p.done === 'O' || p.done === 'Y';
-      const isDone  = completedSet.has(p.plotNo.toString().trim());
+      const isDone  = completedSet.has(p.plotNo.toString().trim()) && !hasPendingLocal(p.plotNo.toString().trim());
       if (wasDone !== isDone) {
         p.done = isDone ? '완료' : '';
         changed = true;
@@ -2588,6 +2715,12 @@ async function autoRetryUpload() {
           } catch(photoErr) {
             failedPhotoCount++;
             recPhotoFailed++;
+            // 신호 문제로 한 장이라도 실패하면 나머지도 똑같이 실패할 가능성이 높음 —
+            // 남은 사진마다 최대 20초씩 낭비하지 않도록 나머지는 실패로 넘기고 이 조사지는 중단
+            const remaining = rec.photoList.slice(rec.photoList.indexOf(p) + 1).filter(rp => !rp.uploaded);
+            failedPhotoCount += remaining.length;
+            recPhotoFailed += remaining.length;
+            break;
           }
         }
       }
@@ -2640,7 +2773,7 @@ async function autoRetryUpload() {
   renderRecordsList(); // 재업로드 버튼 상태 최신화
 }
 
-function updateSyncBadge() {}
+function updateSyncBadge() { updatePendingBar(); updateUploadBtn(); updateListControls(); }
 
 async function flushOfflineQueue() {
   const scriptUrl = localStorage.getItem('script_url') || MASTER_SCRIPT_URL;
@@ -2854,228 +2987,120 @@ async function saveData() {
     return;
   }
 
+  if (_saveBusy) return;
+  const plotNoSelect = document.getElementById('soil-plot-no-select');
+  const plotNoInput  = document.getElementById('soil-plot-no');
+  const plotNo = (plotNoSelect && plotNoSelect.style.display !== 'none' ? plotNoSelect.value : '')
+                 || (plotNoInput ? plotNoInput.value.trim() : '') || '';
+  // 지금 업로드 중인 바로 그 조사지는 저장할 수 없음 (다른 조사지는 저장 가능)
+  if (_uploadBusy && _uploadingPlot === plotNo) {
+    showToast('⏳ [' + plotNo + '] 업로드 중입니다. 끝난 뒤 저장해주세요', 'info');
+    return;
+  }
+  _saveBusy = true;
   const btn = document.getElementById('save-btn');
   btn.disabled = true;
   btn.textContent = '저장 중...';
-  _isUploading = true;
-  // 재업로드 버튼도 비활성화
-  document.querySelectorAll('[id^="reupload-btn-"]').forEach(b => {
-    b.disabled = true; b.textContent = '업로드 중...';
-  });
 
-  const plotNoSelect = document.getElementById('soil-plot-no-select');
-  const plotNoInput  = document.getElementById('soil-plot-no');
-  const plotNo = (plotNoSelect && plotNoSelect.style.display !== 'none' ? plotNoSelect.value : '') 
-                 || (plotNoInput ? plotNoInput.value.trim() : '') || '';
-  const scriptUrl = localStorage.getItem('script_url') || MASTER_SCRIPT_URL;
-  const soilRow = getSoilData();
-  const treeRows = getTreeRows();
-
-  // 로컬 저장 — 같은 조사지번호 있으면 바로 덮어쓰기
-  const records = JSON.parse(localStorage.getItem('survey_records') || '[]');
-  const existingIdx = records.findIndex(r => r.plotNo === plotNo);
-  const existingRec2 = existingIdx !== -1 ? records[existingIdx] : null;
-
-  // 수정 모드: X, Y 좌표는 기존 현장 좌표 유지 (숙소에서 수정 시 좌표 변경 방지)
-  if (existingRec2 && existingRec2.soilRow) {
-    soilRow[8] = existingRec2.soilRow[8]; // X좌표
-    soilRow[9] = existingRec2.soilRow[9]; // Y좌표
-  }
-
-  // 수정 모드: 기존에 업로드된 사진 목록 유지, 새로 추가된 사진만 uploaded:false
-  let photoList;
-  if (existingRec2 && existingRec2.photoList && existingRec2.photoList.length > 0) {
-    // 기존 사진 목록 유지 (업로드 상태 보존)
-    const existingPhotoMap = {};
-    existingRec2.photoList.forEach(p => { existingPhotoMap[p.filename] = p; });
-    const newPhotos = [
-      ...Object.values(photoData).map(p => p.filename),
-      ...Object.values(movePhotoData).map(p => p.filename)
-    ];
-    // 새로 찍은 사진은 uploaded:false, 기존 유지 사진은 상태 그대로
-    photoList = newPhotos.map(fn => existingPhotoMap[fn] || { filename: fn, uploaded: false });
-    // 기존 목록에만 있던 사진도 유지
-    existingRec2.photoList.forEach(p => {
-      if (!newPhotos.includes(p.filename)) photoList.push(p);
-    });
-  } else {
-    photoList = [
-      ...Object.values(photoData).map(p => ({ filename: p.filename, uploaded: false })),
-      ...Object.values(movePhotoData).map(p => ({ filename: p.filename, uploaded: false }))
-    ];
-  }
-
-  const newRecord = {
-    id: existingRec2 ? existingRec2.id : Date.now(),
-    plotNo, date: soilRow[3], basin: soilRow[0],
-    soilRow, treeRows,
-    photoList,
-    synced: false,
-    // 수정 모드: 업로드 상태를 false로 리셋해서 재업로드 유도
-    soilUploaded: false,
-    treeUploaded: false,
-    savedAt: new Date().toLocaleString('ko-KR')
-  };
-  if (existingIdx !== -1) {
-    records[existingIdx] = newRecord;
-  } else {
-    records.push(newRecord);
-  }
-  localStorage.setItem('survey_records', JSON.stringify(records));
-
-  // ZIP을 업로드 시도보다 먼저 생성 — 네트워크 상태/성공 여부와 무관하게 사진 원본을 먼저 파일로 안전하게 남김
-  await zipRecordPhotos(plotNo, newRecord.photoList);
-
-  const teamCode = localStorage.getItem('team_code') || '';
-  const weekCode = (window._plotMap && window._plotMap[plotNo] && window._plotMap[plotNo].week) || '주차미정';
-
-  // 수정 모드: uploaded:false인 사진만 재업로드 (새로 찍은 것만)
-  const isEditMode2 = existingRec2 && existingRec2.photoList &&
-    existingRec2.photoList.length > 0 &&
-    existingRec2.photoList.some(p => p.uploaded);
-
-  const folderId = localStorage.getItem('drive_folder') || MASTER_DRIVE_FOLDER;
-
-  const photoPayloadList = await Promise.all(
-    Object.entries(photoData).map(async ([idx, p]) => {
-      // orig_plotNo_idx(새로 찍은 것)만 업로드 — 없으면 드라이브에 이미 있는 것이므로 스킵
-      const stored = await idbGet(idbOrigKey(plotNo, idx));
-      if (!stored || !stored.base64) return null;
-      return { type: 'photo', base64: stored.base64, filename: p.filename, plotNo, teamCode, weekCode, folderId };
-    })
-  );
-  const movePhotoPayloadList = await Promise.all(
-    Object.entries(movePhotoData).map(async ([idx, p]) => {
-      const stored = await idbGet(idbMoveOrigKey(plotNo, idx));
-      if (!stored || !stored.base64) return null;
-      return { type: 'photo', base64: stored.base64, filename: p.filename, plotNo, teamCode, weekCode, folderId };
-    })
-  );
-  const payloads = [
-    { type: 'soil', row: soilRow },
-    ...(treeRows.length > 0 ? [{ type: 'tree', rows: treeRows }] : []),
-    ...photoPayloadList.filter(Boolean),
-    ...movePhotoPayloadList.filter(Boolean)
-  ];
-
-  if (!scriptUrl || !navigator.onLine) {
-    // 오프라인 — survey_records에만 저장 (autoRetryUpload가 인터넷 연결 시 자동 처리)
-    const msg = !scriptUrl ? '로컬 저장 완료 (Google 연동 미설정)' : '📵 오프라인 — 기기에 저장됨, 인터넷 연결 시 자동 업로드';
-    showToast(msg, 'info');
-    // 오프라인 시 photo_N 클리어 안 함 — 인터넷 연결 후 자동업로드 시 원본으로 업로드하기 위해 유지
-    _doReset();
-    const plotDisplay = document.getElementById('custom-plot-display');
-    if (plotDisplay) { plotDisplay.textContent = '포인트 선택'; plotDisplay.style.color = 'var(--text-sub)'; plotDisplay.style.fontWeight = ''; }
-    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-    document.getElementById('tab-soil').classList.add('active');
-    document.querySelectorAll('.nav-btn')[0].classList.add('active');
-    currentTab = 'tab-soil';
-    _isUploading = false;
-    btn.disabled = false; btn.textContent = '저장 및 업로드';
-    return;
-  }
-
-  // soil/tree 먼저 전송
   try {
-    for (const payload of payloads.filter(p => p.type === 'soil' || p.type === 'tree')) {
-      await sendToScript(scriptUrl, { ...payload, overwrite: true });
+    const soilRow = getSoilData();
+    const treeRows = getTreeRows();
+
+    // 로컬 저장 — 같은 조사지번호 있으면 바로 덮어쓰기
+    const records = JSON.parse(localStorage.getItem('survey_records') || '[]');
+    const existingIdx = records.findIndex(r => r.plotNo === plotNo);
+    const existingRec2 = existingIdx !== -1 ? records[existingIdx] : null;
+
+    // 수정 모드: X, Y 좌표는 기존 현장 좌표 유지 (숙소에서 수정 시 좌표 변경 방지)
+    if (existingRec2 && existingRec2.soilRow) {
+      soilRow[8] = existingRec2.soilRow[8]; // X좌표
+      soilRow[9] = existingRec2.soilRow[9]; // Y좌표
     }
-    const recs0 = JSON.parse(localStorage.getItem('survey_records') || '[]');
-    const recIdx0 = recs0.findIndex(r => r.plotNo === plotNo);
-    if (recIdx0 !== -1) {
-      recs0[recIdx0].soilUploaded = true;
-      if (treeRows.length > 0) recs0[recIdx0].treeUploaded = true;
-      localStorage.setItem('survey_records', JSON.stringify(recs0));
+
+    // 수정 모드: 기존에 업로드된 사진 목록 유지, 새로 추가된 사진만 uploaded:false
+    let photoList;
+    if (existingRec2 && existingRec2.photoList && existingRec2.photoList.length > 0) {
+      const existingPhotoMap = {};
+      existingRec2.photoList.forEach(p => { existingPhotoMap[p.filename] = p; });
+      const newPhotos = [
+        ...Object.values(photoData).map(p => p.filename),
+        ...Object.values(movePhotoData).map(p => p.filename)
+      ];
+      photoList = newPhotos.map(fn => existingPhotoMap[fn] || { filename: fn, uploaded: false });
+      existingRec2.photoList.forEach(p => {
+        if (!newPhotos.includes(p.filename)) photoList.push(p);
+      });
+    } else {
+      photoList = [
+        ...Object.values(photoData).map(p => ({ filename: p.filename, uploaded: false })),
+        ...Object.values(movePhotoData).map(p => ({ filename: p.filename, uploaded: false }))
+      ];
     }
-  } catch(e) {
-    showToast('입지/임목 전송 실패 — 재시도해주세요', 'error');
-    _isUploading = false;
-    btn.disabled = false; btn.textContent = '저장 및 업로드';
-    return;
-  }
 
-  // 사진 1장씩 전송 — 성공/실패 개별 추적
-  const photoPayloads = payloads.filter(p => p.type === 'photo');
-  const failedPhotos = [];
-  let photoSuccessCount = 0;
-
-  for (const payload of photoPayloads) {
-    showToast(`📷 사진 업로드 중... ${photoSuccessCount + 1}/${photoPayloads.length}`, 'info');
-    try {
-      await sendToScript(scriptUrl, payload);
-      // 1장 성공 시 즉시 uploaded:true 저장 (orig 키는 ZIP 저장 후 한꺼번에 정리 — 순서 주의!)
-      const recsP = JSON.parse(localStorage.getItem('survey_records') || '[]');
-      const recIdxP = recsP.findIndex(r => r.plotNo === plotNo);
-      if (recIdxP !== -1 && recsP[recIdxP].photoList) {
-        recsP[recIdxP].photoList = recsP[recIdxP].photoList.map(p =>
-          p.filename === payload.filename ? { ...p, uploaded: true } : p
-        );
-        localStorage.setItem('survey_records', JSON.stringify(recsP));
-      }
-      photoSuccessCount++;
-    } catch(e) {
-      failedPhotos.push(payload);
+    // 새로 찍었거나 다시 찍은 사진(원본이 폰에 남아 있는 사진)은 반드시 '미업로드'로 표시
+    // → 드라이브에 같은 이름 파일이 있어도 새 사진으로 덮어쓰기 위해
+    for (const [idx, p] of Object.entries(photoData)) {
+      const st = await idbGet(idbOrigKey(plotNo, idx));
+      if (st && st.base64) { const e = photoList.find(x => x.filename === p.filename); if (e) e.uploaded = false; }
     }
+    for (const [idx, p] of Object.entries(movePhotoData)) {
+      const st = await idbGet(idbMoveOrigKey(plotNo, idx));
+      if (st && st.base64) { const e = photoList.find(x => x.filename === p.filename); if (e) e.uploaded = false; }
+    }
+
+    const newRecord = {
+      id: existingRec2 ? existingRec2.id : Date.now(),
+      plotNo, date: soilRow[3], basin: soilRow[0],
+      soilRow, treeRows,
+      photoList,
+      synced: false,
+      // 저장할 때마다 업로드 상태를 false로 리셋 → 업로드 버튼으로 올려야 시트에 반영됨
+      soilUploaded: false,
+      treeUploaded: false,
+      savedAt: new Date().toLocaleString('ko-KR')
+    };
+    if (existingIdx !== -1) {
+      records[existingIdx] = newRecord;
+    } else {
+      records.push(newRecord);
+    }
+    localStorage.setItem('survey_records', JSON.stringify(records));
+
+    // 백업 ZIP — 저장할 때 1번만 만들고, 업로드/재업로드 때는 다시 만들지 않음
+    await zipRecordPhotos(plotNo, newRecord.photoList);
+
+    clearDraft();
+    _cleanSavedPlot = plotNo;   // 저장 직후(수정 없음) 상태 → 업로드 버튼 활성화
+    showToast('✅ ' + plotNo + ' 저장 완료 — 업로드 버튼을 눌러주세요 (신호가 없으면 다음 조사지로 이동해도 됩니다)', 'success');
+  } catch (e) {
+    console.error('저장 실패', e);
+    showToast('❌ 저장 중 오류가 났습니다. 다시 눌러주세요', 'error');
+  } finally {
+    _saveBusy = false;
+    btn.disabled = false;
+    btn.textContent = '저장';
+    updateUploadBtn();
+    updatePendingBar();
+    renderRecordsList();
   }
-
-  // 실패한 사진 처리
-  if (failedPhotos.length > 0) {
-    showToast(`⚠️ 사진 ${photoSuccessCount}/${photoPayloads.length}장 완료 — 나머지 ${failedPhotos.length}장은 재업로드 버튼을 눌러주세요`, 'error');
-  }
-
-  // 전체 완료 상태 업데이트
-  const recsF = JSON.parse(localStorage.getItem('survey_records') || '[]');
-  const recIdxF = recsF.findIndex(r => r.plotNo === plotNo);
-  if (recIdxF !== -1) {
-    const allPhotoDone = !recsF[recIdxF].photoList || recsF[recIdxF].photoList.length === 0
-      || recsF[recIdxF].photoList.every(p => p.uploaded);
-    recsF[recIdxF].synced = recsF[recIdxF].soilUploaded && recsF[recIdxF].treeUploaded !== false && allPhotoDone;
-    localStorage.setItem('survey_records', JSON.stringify(recsF));
-  }
-
-  clearDraft();
-
-  if (failedPhotos.length === 0) {
-    showToast('✓ Google Sheets 업로드 완료!', 'success');
-    markPlotDoneInDropdown(plotNo); // 드롭다운 즉시 완료 표시
-  }
-
-  // ZIP은 위에서 이미 생성됨 — 여기서는 전체 성공한 경우에만 orig 키 일괄 정리 (실패분 남아있으면 재업로드에 필요하므로 유지)
-  if (failedPhotos.length === 0) {
-    clearPlotOrigKeys(plotNo);
-  }
-
-  // 저장 완료 후 전체 초기화 (다음 조사 준비)
-  _doReset();
-  // 조사지 위치 박스 숨기기
-  // 커스텀 드롭다운 초기화
-  const plotDisplay = document.getElementById('custom-plot-display');
-  if (plotDisplay) {
-    plotDisplay.textContent = '포인트 선택';
-    plotDisplay.style.color = 'var(--text-sub)';
-    plotDisplay.style.fontWeight = '';
-  }
-  // 입지토양 탭으로 이동
-  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('tab-soil').classList.add('active');
-  document.querySelectorAll('.nav-btn')[0].classList.add('active');
-  currentTab = 'tab-soil';
-
-  btn.disabled = false;
-  btn.textContent = '저장 및 업로드';
-  _isUploading = false;
-  renderRecordsList();
 }
 
 // ====== Apps Script 전송 ======
 // 실패 시 에러 throw (flushOfflineQueue에서 failed 처리용)
+// 신호가 약해서 요청이 응답도 실패도 안 하고 계속 매달리는 상황(완전 오프라인과 다름) 방지용
+// 제한시간 — 이 시간 안에 응답이 없으면 실패로 처리해서, 저장 버튼이 무한정 막히지 않게 함
+const FETCH_TIMEOUT_MS = 20000;
+function fetchWithTimeout(url, options) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
 function sendToScript(scriptUrl, payload) {
-  return fetch(scriptUrl, {
+  return fetchWithTimeout(scriptUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify(payload)
+    body: JSON.stringify({ ...payload, token: APP_ACCESS_TOKEN })
   }).then(function(r) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
@@ -3089,15 +3114,20 @@ function sendToScript(scriptUrl, payload) {
       console.warn('시트 기록 실패:', data.message);
     }
     return data;
+  }).catch(function(err) {
+    if (err.name === 'AbortError') {
+      throw new Error('응답 시간 초과 (신호 약함)');
+    }
+    throw err;
   });
 }
 
 // 실패 시 기본값 반환 (중복확인 등 응답값 필요한 곳)
 function sendToScriptSafe(scriptUrl, payload) {
-  return fetch(scriptUrl, {
+  return fetchWithTimeout(scriptUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify(payload)
+    body: JSON.stringify({ ...payload, token: APP_ACCESS_TOKEN })
   }).then(function(r) { return r.json(); }).catch(function() { return { status: 'ok' }; });
 }
 function wgs84ToEpsg5186(lat, lng) {
@@ -3271,7 +3301,7 @@ function handleMovePhoto(event, i) {
         if (ts) idbSet(idbMoveThumbKey(_plotNoForMoveThumb, i), { base64: ts.split(',')[1], filename }).catch(console.error);
         if (vs) idbSet(idbMoveViewKey(_plotNoForMoveThumb, i),  { base64: vs.split(',')[1], filename }).catch(console.error);
       });
-      saveDraft(); // 사진 저장 직후 즉시 draft 저장
+      saveDraft(); markFormDirty(); // 사진 저장 직후 즉시 draft 저장
 
       // 썸네일 작은 크기로 별도 생성
       const thumbCanvas = document.createElement('canvas');
@@ -3465,6 +3495,7 @@ function toggleVal(btn, fieldId, val) {
   if (val === 'O') { btn.classList.add('on'); }
   else { btn.classList.add('off'); }
   document.getElementById(fieldId).value = val;
+  markFormDirty();
 }
 
 // ====== 임목 표 생성 (50행 고정) ======
@@ -3870,7 +3901,7 @@ function deleteMovePhotoSlot(i) {
     txt.textContent = '탭하여 추가';
     slot.appendChild(txt);
   }
-  saveDraft(); // 사진 삭제 직후 즉시 draft 저장
+  saveDraft(); markFormDirty(); // 사진 삭제 직후 즉시 draft 저장
   showToast('이동사진 삭제됨', 'info');
 }
 
@@ -3947,7 +3978,7 @@ function handlePhoto(event, idx) {
       photoData[idx] = { filename };
       // 조사지번호로 네임스페이스된 키에만 저장 (다른 조사지와 절대 섞이지 않음)
       await idbSet(idbOrigKey(plotNo, idx), { base64, filename }).catch(console.error);
-      saveDraft(); // 사진 저장 직후 즉시 draft 저장
+      saveDraft(); markFormDirty(); // 사진 저장 직후 즉시 draft 저장
 
       // 썸네일: 조사지번호 포함 키로 영구 저장 (복원용)
       const _plotNoForThumb = plotNo;
@@ -4396,7 +4427,18 @@ function markPlotDoneInDropdown(plotNo) {
   // 드롭다운 즉시 재구성
   const teamCode = localStorage.getItem('loaded_team') || '';
   const updatedPlots = JSON.parse(localStorage.getItem('loaded_plots') || '[]');
+  // 드롭다운을 다시 만들면 지금 입력 중인 조사지번호가 지워지므로, 미리 저장해두었다가 복원
+  const _inp = document.getElementById('soil-plot-no');
+  const _disp = document.getElementById('custom-plot-display');
+  const _keepVal = _inp ? _inp.value : '';
+  const _keepTxt = _disp ? _disp.textContent : '';
+  const _keepColor = _disp ? _disp.style.color : '';
+  const _keepWeight = _disp ? _disp.style.fontWeight : '';
   applyLoadedPlots(updatedPlots, teamCode);
+  if (_inp && _keepVal) {
+    _inp.value = _keepVal;
+    if (_disp) { _disp.textContent = _keepTxt; _disp.style.color = _keepColor; _disp.style.fontWeight = _keepWeight; }
+  }
   // 현재 선택된 값 표시 업데이트
   const display = document.getElementById('custom-plot-display');
   if (display && display.textContent.replace('✓ ','').trim() === plotNo) {
@@ -4883,6 +4925,8 @@ function getTreeRows() {
 // ====== 초기화 ======
 // 내부 초기화 로직 (confirm 없음 — onPlotSelect에서 호출)
 function _doReset() {
+  _cleanSavedPlot = null;
+  try { updateUploadBtn(); } catch (e) {}
   // 설정탭 입력값 제외하고 초기화
   const KEEP_IDS = ['setting-script-url', 'setting-drive-folder', 'setting-team-code', 'setting-team-code-top'];
   const RESET_READONLY = ['soil-basin', 'soil-basin-code']; // readonly지만 초기화 필요한 항목
@@ -4965,6 +5009,7 @@ function setFilter(f, btn) {
 
 // ====== 목록 렌더링 ======
 function renderRecordsList() {
+  updatePendingBar(); updateListControls();
   const records = JSON.parse(localStorage.getItem('survey_records') || '[]');
   const container = document.getElementById('records-list');
   if (records.length === 0) {
@@ -4976,14 +5021,14 @@ function renderRecordsList() {
   function badge(ok, label) {
     return ok
       ? `<span style="font-size:12px;padding:3px 10px;border-radius:20px;background:#E1F5EE;color:#0F6E56;font-weight:700;">✓ ${label} 업로드 완료</span>`
-      : `<span style="font-size:12px;padding:3px 10px;border-radius:20px;background:#FDECEA;color:#C0392B;font-weight:700;">✗ ${label} 업로드 실패</span>`;
+      : `<span style="font-size:12px;padding:3px 10px;border-radius:20px;background:#FDECEA;color:#C0392B;font-weight:700;">✗ ${label} 미업로드</span>`;
   }
 
 
 
   // 업로드 중 재업로드 버튼 비활성화 여부
-  const reuploadDisabled = _isUploading ? 'disabled style="width:100%;padding:9px;margin-top:6px;background:#ccc;color:#888;border:1px solid #bbb;border-radius:var(--radius-sm);font-size:14px;font-weight:700;cursor:not-allowed;"' : 'style="width:100%;padding:9px;margin-top:6px;background:#FDECEA;color:#C0392B;border:1px solid #F5B7B1;border-radius:var(--radius-sm);font-size:14px;font-weight:700;cursor:pointer;"';
-  const reuploadLabel = _isUploading ? '업로드 중...' : '📤 재업로드';
+  const reuploadDisabled = _uploadBusy ? 'disabled style="width:100%;padding:9px;margin-top:6px;background:#ccc;color:#888;border:1px solid #bbb;border-radius:var(--radius-sm);font-size:14px;font-weight:700;cursor:not-allowed;"' : 'style="width:100%;padding:9px;margin-top:6px;background:#FDECEA;color:#C0392B;border:1px solid #F5B7B1;border-radius:var(--radius-sm);font-size:14px;font-weight:700;cursor:pointer;"';
+  const reuploadLabel = _uploadBusy ? '⏳ 다른 업로드 진행 중' : '📤 업로드';
 
   const list = records.slice().reverse();
 
@@ -5137,116 +5182,278 @@ function renderRecordsList() {
 
 
 // ====== 재업로드 ======
-async function reuploadRecord(id) {
-  const records = JSON.parse(localStorage.getItem('survey_records') || '[]');
-  const rec = records.find(r => r.id === id);
-  if (!rec) return;
-  if (_isUploading) { showToast('⏳ 업로드 진행 중입니다. 잠시 후 다시 시도해주세요', 'info'); return; }
-  if (!navigator.onLine) { showToast('📵 오프라인 상태입니다. 인터넷 연결 후 다시 시도해주세요', 'error'); return; }
+// ====== 사진에 GPS 좌표(EXIF) 넣기 — 업로드할 때 저장된 조사지 좌표(X/Y)를 위도·경도로 바꿔서 사진에 기록 ======
+// 좌표가 없거나 이상하면(빈칸, 글자, 한국 밖) 사진은 그대로 올림. 사진 본체(화질)는 건드리지 않고 작은 정보 조각만 끼워 넣음.
+function epsg5186ToWgs84(x, y) {
+  let lat = 38 + (y - 600000) / 110950;
+  let lng = 127 + (x - 200000) / (111320 * Math.cos(lat * Math.PI / 180));
+  const h = 1e-6;
+  for (let it = 0; it < 8; it++) {
+    const p = wgs84ToEpsg5186(lat, lng);
+    const ex = x - p.x, ey = y - p.y;
+    if (Math.abs(ex) < 0.005 && Math.abs(ey) < 0.005) break;
+    const pa = wgs84ToEpsg5186(lat + h, lng), pb = wgs84ToEpsg5186(lat, lng + h);
+    const a11 = (pa.x - p.x) / h, a12 = (pb.x - p.x) / h;
+    const a21 = (pa.y - p.y) / h, a22 = (pb.y - p.y) / h;
+    const det = a11 * a22 - a12 * a21;
+    if (!det) break;
+    lat += (ex * a22 - ey * a12) / det;
+    lng += (a11 * ey - a21 * ex) / det;
+  }
+  return { lat, lng };
+}
+function coordsFromSoilRow(soilRow) {
+  if (!soilRow) return null;
+  const sx = String(soilRow[8] == null ? '' : soilRow[8]).trim();
+  const sy = String(soilRow[9] == null ? '' : soilRow[9]).trim();
+  if (!/^-?\d+(\.\d+)?$/.test(sx) || !/^-?\d+(\.\d+)?$/.test(sy)) return null;
+  const { lat, lng } = epsg5186ToWgs84(parseFloat(sx), parseFloat(sy));
+  if (!isFinite(lat) || !isFinite(lng) || lat < 32 || lat > 39.5 || lng < 123 || lng > 132.5) return null;
+  return { lat, lng };
+}
+function addGpsExif(b64, lat, lng) {
+  try {
+    const bin = atob(b64);
+    const n = bin.length;
+    if (n < 4 || bin.charCodeAt(0) !== 0xFF || bin.charCodeAt(1) !== 0xD8) return b64;
+    // 이미 EXIF가 있으면 건드리지 않음
+    let pos = 2;
+    while (pos + 4 < n && bin.charCodeAt(pos) === 0xFF) {
+      const mk = bin.charCodeAt(pos + 1);
+      const len = (bin.charCodeAt(pos + 2) << 8) | bin.charCodeAt(pos + 3);
+      if (mk === 0xE1 && bin.substr(pos + 4, 4) === 'Exif') return b64;
+      if (mk === 0xDA) break;
+      pos += 2 + len;
+    }
+    // 삽입 위치: JFIF(APP0)가 있으면 그 바로 뒤, 없으면 맨 앞(SOI 뒤)
+    let ins = 2;
+    if (bin.charCodeAt(2) === 0xFF && bin.charCodeAt(3) === 0xE0) ins = 4 + ((bin.charCodeAt(4) << 8) | bin.charCodeAt(5));
+    const tiff = new Uint8Array(140);
+    const dv = new DataView(tiff.buffer);
+    tiff[0] = 0x49; tiff[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+    dv.setUint16(8, 1, true);                                  // IFD0: 항목 1개
+    dv.setUint16(10, 0x8825, true); dv.setUint16(12, 4, true); dv.setUint32(14, 1, true); dv.setUint32(18, 26, true);
+    dv.setUint32(22, 0, true);
+    dv.setUint16(26, 5, true);                                 // GPS IFD: 항목 5개
+    const ent = (i, tag, type, cnt) => { const o = 28 + i * 12; dv.setUint16(o, tag, true); dv.setUint16(o + 2, type, true); dv.setUint32(o + 4, cnt, true); return o + 8; };
+    let o = ent(0, 0, 1, 4); tiff[o] = 2; tiff[o + 1] = 2; tiff[o + 2] = 0; tiff[o + 3] = 0;
+    o = ent(1, 1, 2, 2); tiff[o] = lat >= 0 ? 0x4E : 0x53; tiff[o + 1] = 0;
+    o = ent(2, 2, 5, 3); dv.setUint32(o, 92, true);
+    o = ent(3, 3, 2, 2); tiff[o] = lng >= 0 ? 0x45 : 0x57; tiff[o + 1] = 0;
+    o = ent(4, 4, 5, 3); dv.setUint32(o, 116, true);
+    dv.setUint32(88, 0, true);
+    const putDms = (off, v) => {
+      v = Math.abs(v);
+      let d = Math.floor(v), m = Math.floor((v - d) * 60), s = Math.round(((v - d) * 60 - m) * 60 * 10000);
+      if (s >= 600000) { s -= 600000; m += 1; } if (m >= 60) { m -= 60; d += 1; }
+      dv.setUint32(off, d, true); dv.setUint32(off + 4, 1, true);
+      dv.setUint32(off + 8, m, true); dv.setUint32(off + 12, 1, true);
+      dv.setUint32(off + 16, s, true); dv.setUint32(off + 20, 10000, true);
+    };
+    putDms(92, lat); putDms(116, lng);
+    const segLen = 2 + 6 + tiff.length;
+    const out = new Uint8Array(n + 2 + segLen);
+    for (let i = 0; i < ins; i++) out[i] = bin.charCodeAt(i);
+    let p = ins;
+    out[p++] = 0xFF; out[p++] = 0xE1; out[p++] = (segLen >> 8) & 255; out[p++] = segLen & 255;
+    out[p++] = 0x45; out[p++] = 0x78; out[p++] = 0x69; out[p++] = 0x66; out[p++] = 0; out[p++] = 0;
+    out.set(tiff, p); p += tiff.length;
+    for (let i = ins; i < n; i++) out[p++] = bin.charCodeAt(i);
+    let res = '';
+    for (let i = 0; i < out.length; i += 0x8000) res += String.fromCharCode.apply(null, out.subarray(i, i + 0x8000));
+    return btoa(res);
+  } catch (e) {
+    console.warn('GPS EXIF 삽입 실패 — 사진은 그대로 올립니다', e);
+    return b64;
+  }
+}
+
+// ====== 업로드 (저장과 분리) ======
+// 저장 기록 1건을 구글에 올림: 입지 → 임목 → 사진(1장씩). 한 번 실패하면 나머지는 시도하지 않고 멈춤.
+// 반환: {status:'ok'|'fail'|'stopped'|'missing', msg}
+function patchRecord(id, fn) {
+  const recs = JSON.parse(localStorage.getItem('survey_records') || '[]');
+  const i = recs.findIndex(r => r.id === id);
+  if (i === -1) return null;
+  fn(recs[i]);
+  localStorage.setItem('survey_records', JSON.stringify(recs));
+  return recs[i];
+}
+function getRecord(id) {
+  return JSON.parse(localStorage.getItem('survey_records') || '[]').find(r => r.id === id) || null;
+}
+
+async function probeConnection() {
+  if (!navigator.onLine) return false;
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), PROBE_TIMEOUT_MS);
+  try {
+    await fetch('https://www.google.com/generate_204', { mode: 'no-cors', cache: 'no-store', signal: c.signal });
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function doUploadOne(id) {
+  let rec = getRecord(id);
+  if (!rec) return { status: 'missing' };
   const scriptUrl = localStorage.getItem('script_url') || MASTER_SCRIPT_URL;
-  if (!scriptUrl) { showToast('Google 연동 설정이 필요합니다', 'error'); return; }
-
-  const btn = document.getElementById('reupload-btn-' + id);
-  const saveBtn = document.getElementById('save-btn');
-  _isUploading = true;
-  if (btn) { btn.disabled = true; btn.textContent = '업로드 중...'; }
-  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '업로드 중...'; }
-  // 다른 재업로드 버튼도 비활성화
-  document.querySelectorAll('[id^="reupload-btn-"]').forEach(b => {
-    b.disabled = true; b.textContent = '업로드 중...';
-  });
-  showToast('📤 ' + rec.plotNo + ' 재업로드 중...', 'info');
-
   const plotNo   = rec.plotNo;
   const teamCode = (rec.soilRow && rec.soilRow[6]) || localStorage.getItem('team_code') || '';
   const weekCode = (rec.soilRow && rec.soilRow[34]) || (window._plotMap && window._plotMap[plotNo]?.week) || '주차미정';
   const folderId = localStorage.getItem('drive_folder') || MASTER_DRIVE_FOLDER;
-
+  _uploadingPlot = plotNo;
+  const gpsCoords = coordsFromSoilRow(rec.soilRow);
   try {
-    // 입지토양 미완료 시 재업로드
+    if (_stopRequested) return { status: 'stopped' };
     if (!rec.soilUploaded && rec.soilRow) {
       await sendToScript(scriptUrl, { type: 'soil', row: rec.soilRow, overwrite: true });
-      rec.soilUploaded = true;
+      rec = patchRecord(id, r => { r.soilUploaded = true; }) || rec;
     }
-    // 임목조사 미완료 시 재업로드
+    if (_stopRequested) return { status: 'stopped' };
     if (!rec.treeUploaded && rec.treeRows && rec.treeRows.length > 0) {
       await sendToScript(scriptUrl, { type: 'tree', rows: rec.treeRows, overwrite: true });
-      rec.treeUploaded = true;
+      rec = patchRecord(id, r => { r.treeUploaded = true; }) || rec;
     }
-    // 사진 미완료 시 재업로드
-    if (rec.photoList && rec.photoList.length > 0) {
-      const totalPhotos = rec.photoList.filter(p => !p.uploaded).length;
-      let donePhotos = 0;
-      let failedPhotos = 0;
-      for (const p of rec.photoList) {
-        if (p.uploaded) continue;
-        const isMove = p.filename.includes('기존현황');
-        const slotIdx = isMove
-          ? ['N_기존현황','E_기존현황','S_기존현황','W_기존현황'].findIndex(s => p.filename.includes('(' + s + ')'))
-          : PHOTO_SLOTS.findIndex(s => p.filename.includes('(' + s + ')'));
-
-        // 드라이브에 이미 파일이 있는지 먼저 확인
-        try {
-          const checkResult = await sendToScriptSafe(scriptUrl, {
-            type: 'photoCheck', filename: p.filename, folderId,
-            plotNo, teamCode, weekCode
-          });
-          if (checkResult && checkResult.exists) {
-            // 드라이브에 이미 있으면 완료 처리 (origKey는 ZIP 생성 후 한꺼번에 정리)
-            p.uploaded = true;
-            const recsP = JSON.parse(localStorage.getItem('survey_records') || '[]');
-            const pIdx = recsP.findIndex(r => r.id === id);
-            if (pIdx !== -1) { recsP[pIdx] = rec; localStorage.setItem('survey_records', JSON.stringify(recsP)); }
-            continue;
-          }
-        } catch(e) { /* 확인 실패 시 업로드 시도 */ }
-
-        let base64 = null;
-        let usedOrigKey = null;
-        if (slotIdx >= 0) {
-          // origKey(조사지번호 포함) 우선 — 다른 조사지 사진 섞임 방지
-          const origKey = isMove ? idbMoveOrigKey(plotNo, slotIdx) : idbOrigKey(plotNo, slotIdx);
-          let stored = await idbGet(origKey);
-          if (stored && stored.base64) { base64 = stored.base64; usedOrigKey = origKey; }
-        }
-        if (!base64) { console.warn('재업로드: 원본 사진 없음 —', p.filename); failedPhotos++; continue; }
-        donePhotos++;
-        showToast(`📷 ${plotNo} 사진 재업로드 중... ${donePhotos}/${totalPhotos}`, 'info');
-        try {
-          await sendToScript(scriptUrl, { type: 'photo', base64, filename: p.filename, plotNo, teamCode, weekCode, folderId });
-          p.uploaded = true;
-          // uploaded 상태 즉시 저장 (origKey는 ZIP 생성 후 한꺼번에 정리)
-          const recsP = JSON.parse(localStorage.getItem('survey_records') || '[]');
-          const pIdx = recsP.findIndex(r => r.id === id);
-          if (pIdx !== -1) { recsP[pIdx] = rec; localStorage.setItem('survey_records', JSON.stringify(recsP)); }
-        } catch(photoErr) {
-          failedPhotos++;
-          console.warn('사진 업로드 실패:', p.filename, photoErr);
-        }
+    const pending = (rec.photoList || []).filter(p => !p.uploaded);
+    let done = 0, missingOrig = 0;
+    for (const p of pending) {
+      if (_stopRequested) return { status: 'stopped' };
+      const isMove = p.filename.includes('기존현황');
+      const slotIdx = isMove
+        ? ['N_기존현황','E_기존현황','S_기존현황','W_기존현황'].findIndex(s => p.filename.includes('(' + s + ')'))
+        : PHOTO_SLOTS.findIndex(s => p.filename.includes('(' + s + ')'));
+      let base64 = null;
+      if (slotIdx >= 0) {
+        // 조사지번호가 들어간 키만 사용 — 다른 조사지 사진이 섞이지 않게
+        const stored = await idbGet(isMove ? idbMoveOrigKey(plotNo, slotIdx) : idbOrigKey(plotNo, slotIdx));
+        if (stored && stored.base64) base64 = stored.base64;
       }
-      if (failedPhotos > 0) {
-        showToast(`⚠️ ${plotNo} 사진 ${failedPhotos}장 실패 — 재업로드 버튼을 다시 눌러주세요`, 'error');
-        _isUploading = false;
-        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '저장 및 업로드'; }
-        if (btn) { btn.disabled = false; btn.textContent = '📤 재업로드'; }
-        renderRecordsList();
-        return;
-      }
+      if (!base64) { console.warn('원본 사진 없음 —', p.filename); missingOrig++; continue; }
+      showToast('📷 ' + plotNo + ' 사진 업로드 중... ' + (done + 1) + '/' + pending.length, 'info');
+      // 저장된 조사지 좌표가 있으면 사진에 GPS 좌표를 넣음 (없거나 이상하면 그대로)
+      if (gpsCoords) base64 = addGpsExif(base64, gpsCoords.lat, gpsCoords.lng);
+      // 드라이브에 같은 이름이 이미 있어도 새 사진으로 덮어씀 (서버가 같은 파일명은 덮어쓰기)
+      await sendToScript(scriptUrl, { type: 'photo', base64, filename: p.filename, plotNo, teamCode, weekCode, folderId });
+      patchRecord(id, r => { const ph = (r.photoList || []).find(x => x.filename === p.filename); if (ph) ph.uploaded = true; });
+      done++;
     }
-    // 결과 저장
-    const idx = records.findIndex(r => r.id === id);
-    if (idx !== -1) { records[idx] = rec; localStorage.setItem('survey_records', JSON.stringify(records)); }
-    showToast('✅ ' + rec.plotNo + ' 재업로드 완료!', 'success');
-    // 전부 성공했으니 orig 키 일괄 정리 (ZIP은 최초 저장 시점에 이미 생성됨 — 재업로드 성공 시 다시 만들 필요 없음)
-    clearPlotOrigKeys(plotNo);
-    _isUploading = false;
-    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '저장 및 업로드'; }
-    renderRecordsList();
-  } catch(e) {
-    showToast('❌ 재업로드 실패 — 다시 시도해주세요', 'error');
-    _isUploading = false;
-    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '저장 및 업로드'; }
-    if (btn) { btn.disabled = false; btn.textContent = '📤 재업로드'; }
+    const fin = patchRecord(id, r => {
+      const treeHas = r.treeRows && r.treeRows.length > 0;
+      const photosOk = !r.photoList || r.photoList.length === 0 || r.photoList.every(p => p.uploaded);
+      r.synced = !!(r.soilUploaded && (!treeHas || r.treeUploaded) && photosOk);
+    });
+    if (fin && fin.synced) {
+      clearPlotOrigKeys(plotNo);   // 전부 성공했으니 폰의 사진 원본 정리 (ZIP은 저장할 때 이미 만들었음)
+      markPlotDoneInDropdown(plotNo);
+      return { status: 'ok' };
+    }
+    return { status: 'fail', msg: missingOrig > 0 ? '폰에 원본 사진이 없는 사진 ' + missingOrig + '장' : '' };
+  } catch (e) {
+    console.warn('업로드 실패:', plotNo, e);
+    return { status: 'fail', msg: (e && e.message) || '' };
+  }
+}
+
+function _uploadEnd() {
+  _uploadBusy = false; _uploadingPlot = null; _stopRequested = false;
+  updateUploadBtn(); updatePendingBar(); updateListControls(); renderRecordsList();
+}
+function _uploadBegin(plotNo) {
+  _uploadBusy = true; _stopRequested = false; _uploadingPlot = plotNo;
+  updateUploadBtn(); updateListControls(); renderRecordsList();
+}
+function _failMessage(plotNo, r) {
+  if (r.status === 'stopped') return '⛔ ' + plotNo + ' 업로드를 중지했습니다. 올라간 부분은 저장되어 있고 나머지는 나중에 이어서 올릴 수 있습니다';
+  if (/인증/.test(r.msg || '')) return '❌ 인증 실패 — 앱과 서버 버전이 맞는지 확인해주세요';
+  return '⚠️ ' + plotNo + ' 업로드 실패' + (r.msg ? ' (' + r.msg + ')' : '') + ' — 신호가 약하면 저장목록에서 나중에 다시 업로드해주세요';
+}
+
+// 저장목록의 업로드 버튼(조사지 1건)
+async function uploadRecord(id) {
+  const rec = getRecord(id);
+  if (!rec) return { ok: false };
+  if (_uploadBusy) { showToast('⏳ 업로드 진행 중입니다. 끝난 뒤 다시 눌러주세요', 'info'); return { ok: false }; }
+  const scriptUrl = localStorage.getItem('script_url') || MASTER_SCRIPT_URL;
+  if (!scriptUrl) { showToast('Google 연동 설정이 필요합니다', 'error'); return { ok: false }; }
+  if (!navigator.onLine) { showToast('📵 오프라인 상태입니다. 인터넷 연결 후 다시 눌러주세요', 'error'); return { ok: false, reason: 'offline' }; }
+  _uploadBegin(rec.plotNo);
+  try {
+    showToast('📶 신호 확인 중...', 'info');
+    if (!(await probeConnection())) {
+      showToast('📶 신호가 약해 업로드하지 않았습니다. 저장은 되어 있으니 나중에 저장목록에서 업로드해주세요', 'error');
+      return { ok: false, reason: 'weak' };
+    }
+    showToast('📤 ' + rec.plotNo + ' 업로드 중...', 'info');
+    const r = await doUploadOne(id);
+    if (r.status === 'ok') { showToast('✅ ' + rec.plotNo + ' 업로드 완료!', 'success'); return { ok: true }; }
+    showToast(_failMessage(rec.plotNo, r), r.status === 'stopped' ? 'info' : 'error');
+    return { ok: false, reason: r.status };
+  } finally {
+    _uploadEnd();
+  }
+}
+// (예전 이름 유지: 저장목록 버튼이 이 이름을 부름)
+function reuploadRecord(id) { return uploadRecord(id); }
+
+// 조사 화면의 업로드 버튼 — 방금 저장한 조사지를 올림
+async function uploadCurrent() {
+  const cur = (document.getElementById('soil-plot-no') || {}).value || '';
+  if (!cur) { showToast('조사지를 먼저 선택해주세요', 'error'); return; }
+  if (_cleanSavedPlot !== cur) { showToast('수정한 내용이 있습니다. 저장을 먼저 눌러주세요', 'error'); return; }
+  const rec = JSON.parse(localStorage.getItem('survey_records') || '[]').find(r => r.plotNo === cur);
+  if (!rec) { showToast('저장된 기록이 없습니다. 저장을 먼저 눌러주세요', 'error'); return; }
+  const r = await uploadRecord(rec.id);
+  if (r.ok) {
+    // 올리는 동안 다른 조사지로 옮겼거나 내용을 고쳤다면 화면은 건드리지 않음
+    const nowPlot = (document.getElementById('soil-plot-no') || {}).value || '';
+    if (nowPlot === cur && _cleanSavedPlot === cur) {
+      _doReset();
+      const plotDisplay = document.getElementById('custom-plot-display');
+      if (plotDisplay) { plotDisplay.textContent = '포인트 선택'; plotDisplay.style.color = 'var(--text-sub)'; plotDisplay.style.fontWeight = ''; }
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('tab-soil').classList.add('active');
+      document.querySelectorAll('.nav-btn')[0].classList.add('active');
+      currentTab = 'tab-soil';
+    }
+  }
+}
+
+// 저장목록의 "전체 업로드" — 미업로드 조사지를 저장한 순서대로 올리고, 하나라도 실패하면 거기서 멈춤
+async function uploadAll() {
+  if (_uploadBusy) { showToast('⏳ 업로드 진행 중입니다', 'info'); return; }
+  const list = pendingRecords();
+  if (list.length === 0) { showToast('올릴 조사지가 없습니다', 'info'); return; }
+  const scriptUrl = localStorage.getItem('script_url') || MASTER_SCRIPT_URL;
+  if (!scriptUrl) { showToast('Google 연동 설정이 필요합니다', 'error'); return; }
+  if (!navigator.onLine) { showToast('📵 오프라인 상태입니다. 인터넷 연결 후 다시 눌러주세요', 'error'); return; }
+  _uploadBegin(list[0].plotNo);
+  let done = 0, stopMsg = '';
+  try {
+    showToast('📶 신호 확인 중...', 'info');
+    if (!(await probeConnection())) {
+      showToast('📶 신호가 약해 업로드하지 않았습니다. 신호가 좋은 곳에서 다시 눌러주세요', 'error');
+      return;
+    }
+    for (const rec of list) {
+      if (_stopRequested) { stopMsg = '중지함'; break; }
+      _uploadingPlot = rec.plotNo;
+      showToast('📤 ' + rec.plotNo + ' 업로드 중... (' + (done + 1) + '/' + list.length + ')', 'info');
+      const r = await doUploadOne(rec.id);
+      if (r.status === 'ok') { done++; updatePendingBar(); continue; }
+      stopMsg = r.status === 'stopped' ? '중지함' : rec.plotNo + ' 실패로 멈춤';
+      showToast(_failMessage(rec.plotNo, r), r.status === 'stopped' ? 'info' : 'error');
+      break;
+    }
+    const left = list.length - done;
+    if (!stopMsg) showToast('✅ 전체 업로드 완료 — ' + done + '건', 'success');
+    else showToast('전체 업로드 결과: ' + done + '건 완료, ' + left + '건 남음 (' + stopMsg + ')', left > 0 ? 'error' : 'success');
+  } finally {
+    _uploadEnd();
   }
 }
 
