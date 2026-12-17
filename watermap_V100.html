@@ -402,6 +402,18 @@ body.dark-mode #tab-tree table td:first-child {
 .google-setup p { font-size: 14px; color: var(--text-sub); line-height: 1.7; }
 .google-setup code { font-family: monospace; background: var(--white); padding: 2px 6px; border-radius: 4px; font-size: 13px; color: var(--green-dark); border: 1px solid var(--green-mid); }
 
+/* 조사지번호를 고르기 전에는 입력·촬영을 막음 (고르는 순간 화면이 비워져 입력한 내용이 사라지기 때문) */
+body.no-plot #tab-soil input,
+body.no-plot #tab-soil select,
+body.no-plot #tab-soil textarea,
+body.no-plot #tab-soil button,
+body.no-plot #tab-soil label,
+body.no-plot #tab-tree input,
+body.no-plot #tab-tree select,
+body.no-plot #tab-tree textarea,
+body.no-plot #tab-tree button,
+body.no-plot #tab-tree label { pointer-events:none; }
+body.no-plot #tab-soil #soil-plot-no, body.no-plot #tab-soil button.gps-btn { pointer-events:auto; }
 </style>
 
 <!-- ZIP 도구(JSZip 3.10.1) — 신호가 없거나 약해도 앱이 열리고 ZIP이 만들어지도록 앱 안에 포함 -->
@@ -483,13 +495,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       <div class="row2" style="margin-bottom:10px;">
         <div class="field">
           <label>X</label>
-          <input type="text" id="soil-x" placeholder="자동입력 또는 직접 입력"
-            oninput="document.getElementById('gps-display').textContent='수동 입력됨';document.getElementById('gps-accuracy').textContent='직접 입력한 좌표';">
+          <input type="text" id="soil-x" placeholder="GPS 자동입력" readonly style="background:var(--gray-bg);color:var(--text);cursor:not-allowed;">
         </div>
         <div class="field">
           <label>Y</label>
-          <input type="text" id="soil-y" placeholder="자동입력 또는 직접 입력"
-            oninput="document.getElementById('gps-display').textContent='수동 입력됨';document.getElementById('gps-accuracy').textContent='직접 입력한 좌표';">
+          <input type="text" id="soil-y" placeholder="GPS 자동입력" readonly style="background:var(--gray-bg);color:var(--text);cursor:not-allowed;">
         </div>
       </div>
       <div class="row2">
@@ -1138,6 +1148,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         ② 조사팀관리 시트 헤더(1행): <strong>A유역명 / B유역코드 / C조사지번호 / D X좌표 / E Y좌표 / F주소 / G조사팀 / H주차 / I완료여부</strong><br>
         &nbsp;&nbsp;&nbsp;※ G열(조사팀)이 앱에서 고른 팀과 같은 행만 앱에 나옵니다. H열(주차)은 드라이브의 주차 폴더 이름이 됩니다<br>
         &nbsp;&nbsp;&nbsp;※ I열에 '완료'라고 쓰면 그 조사지는 앱에 나오지 않습니다. 조사지가 모두 '완료'인 팀은 팀 목록에도 나오지 않습니다. 열을 중간에 끼워 넣지 마세요<br>
+        &nbsp;&nbsp;&nbsp;※ 업로드하면 맨 오른쪽에 '업로드일시'와 '업로드사진'이 자동으로 적힙니다. 다 올라가야 날짜가 나오고, 그 전에는 '미완료'로 나옵니다<br>
         ③ 상단 메뉴 → 확장 프로그램 → Apps Script<br>
         ※ '접속관리' 시트를 만들고 A1칸에 '접속 비밀번호', B1칸에 비밀번호를 적습니다. B1이 비어 있으면 앱에서 불러오기와 업로드가 되지 않습니다<br>
         ④ 기존 코드를 모두 지우고 아래 코드 전체 붙여넣기 → 저장<br>
@@ -1146,10 +1157,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         <span style="color:var(--text-sub);">※ 헤더(항목명)는 첫 저장 시 자동으로 생성됩니다</span>
       </div>
       <div style="background:var(--gray-bg);border-radius:var(--radius-sm);padding:10px;font-family:monospace;font-size:11px;color:var(--text);line-height:1.7;overflow-x:auto;white-space:pre;" id="apps-script-code">// =============================================
-// 산림 현장조사 전자야장 - Apps Script (V24)
+// 산림 현장조사 전자야장 - Apps Script (V25)
 // 수정: 시트가 커져도 느려지지 않게 필요한 열만 읽음, 잠금을 풀기 전에 기록 완료,
 //       조회도 통행증 확인, 새 사진은 링크 공개 안 함(폴더를 공유받은 사람만),
-//       접속 비밀번호 확인('접속관리' 시트 B1칸. 바꾸면 예전 비밀번호는 바로 못 씀)
+//       접속 비밀번호 확인('접속관리' 시트 B1칸. 바꾸면 예전 비밀번호는 바로 못 씀),
+//       업로드 현황을 '조사팀관리' 시트 오른쪽 끝 두 열에 자동 기록
 // =============================================
 
 const SOIL_SHEET  = '현장조사(입지 및 토양)';
@@ -1253,11 +1265,13 @@ function doPost(e) {
     let result = { status: 'ok' };
 
     if (payload.type === 'soil') {
-      result = handleSoil(ss, payload.row);
+      result = handleSoil(ss, payload.row, payload);
     } else if (payload.type === 'tree') {
-      result = handleTree(ss, payload.rows, payload.overwrite !== false);
+      result = handleTree(ss, payload.rows, payload.overwrite !== false, payload);
     } else if (payload.type === 'photo') {
       result = handlePhoto(ss, payload);
+    } else if (payload.type === 'status') {
+      result = withLock(function() { writeStatus(ss, payload.plotNo, payload); return { status: 'ok' }; });
     } else if (payload.type === 'photoCheck') {
       result = handlePhotoCheck(ss, payload);
     } else {
@@ -1294,9 +1308,49 @@ function readPlotNos(sheet) {
 }
 
 // =============================================
+// 업로드 현황 — '조사팀관리'에서 그 조사지 줄에 업로드일시와 사진 수를 적음 (잠금 안에서 호출)
+// 두 열은 제목(1행)으로 찾고, 없으면 맨 오른쪽에 새로 만듦. 기존 열은 건드리지 않음
+// 다 올라가기 전에는 날짜 대신 '미완료'. 여기서 오류가 나도 조사 자료 저장에는 영향 없음
+// =============================================
+const STATUS_HEADER = ['업로드일시', '업로드사진'];
+function writeStatus(ss, plotNo, info) {
+  try {
+    if (!info || !info.photoTotal) return;   // 예전 앱에서 온 요청
+    const sheet = ss.getSheetByName(PLOT_SHEET);
+    if (!sheet) return;
+    const key = (plotNo || '').toString().trim();
+    const rows = [];
+    readPlotNos(sheet).forEach(function(v, i) { if (key &amp;&amp; (v || '').toString().trim() === key) rows.push(i + 2); });
+    if (rows.length === 0) return;
+
+    const lastCol = Math.max(sheet.getLastColumn(), 9);
+    const head = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function(v) { return (v || '').toString().trim(); });
+    let next = lastCol;
+    const cols = STATUS_HEADER.map(function(name) {
+      const at = head.indexOf(name);
+      if (at &gt;= 0) return at + 1;
+      next++;
+      if (sheet.getMaxColumns() &lt; next) sheet.insertColumnsAfter(sheet.getMaxColumns(), next - sheet.getMaxColumns());
+      sheet.getRange(1, next, 1, 1).setValues([[name]]);
+      return next;
+    });
+    const when = info.final ? Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm') : '미완료';
+    const count = (info.photoDone || 0) + '/' + info.photoTotal + '장';
+    rows.forEach(function(r) {
+      sheet.getRange(r, cols[0], 1, 1).setValues([[when]]);
+      sheet.getRange(r, cols[1], 1, 1).setValues([[count]]);
+    });
+  } catch (e) {
+    console.warn('업로드 현황 기록 실패: ' + e);
+  }
+}
+
+// =============================================
 // 입지토양 저장
 // =============================================
-function handleSoil(ss, row) {
+function handleSoil(ss, row, info) {
+  // '='나 '+'로 시작하는 글을 시트가 계산식으로 바꾸지 않도록 글자로 표시
+  row = row.map(function(v) { return typeof v === 'string' &amp;&amp; /^\s*[=+]/.test(v) ? "'" + v : v; });
   return withLock(function() {
     const sheet = ss.getSheetByName(SOIL_SHEET) || ss.insertSheet(SOIL_SHEET);
     ensureHeader(sheet, SOIL_HEADER);
@@ -1312,6 +1366,7 @@ function handleSoil(ss, row) {
     } else {
       sheet.appendRow(row);
     }
+    writeStatus(ss, plotNo, info);
     return { status: 'ok', sheet: SOIL_SHEET };
   });
 }
@@ -1319,7 +1374,7 @@ function handleSoil(ss, row) {
 // =============================================
 // 임목조사 저장 (조사지번호 기준 덮어쓰기) — 잠금 안에서 '지우기 → 한 번에 쓰기'를 끝까지 처리
 // =============================================
-function handleTree(ss, rows, overwrite) {
+function handleTree(ss, rows, overwrite, info) {
   if (!rows || rows.length === 0) return { status: 'ok', message: 'no tree data' };
   return withLock(function() {
     const sheet = ss.getSheetByName(TREE_SHEET) || ss.insertSheet(TREE_SHEET);
@@ -1354,6 +1409,7 @@ function handleTree(ss, rows, overwrite) {
       sheet.insertRowsAfter(sheet.getMaxRows(), needRows - sheet.getMaxRows());
     }
     sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
+    if (info &amp;&amp; info.final) writeStatus(ss, plotNo, info);
     return { status: 'ok', sheet: TREE_SHEET, count: rows.length, overwritten: existingRows.length &gt; 0 };
   });
 }
@@ -1441,6 +1497,7 @@ function handlePhoto(ss, payload) {
       } catch(sheetErr) {
         return { status: 'warn', url: fileUrl, message: '드라이브 저장 성공, 시트 기록 실패: ' + sheetErr.message };
       }
+      if (payload.final) writeStatus(ss, payload.plotNo, payload);
       return { status: 'ok', url: fileUrl };
     });
 
@@ -1722,11 +1779,38 @@ function markFormDirty() {
     if (t && t.closest && t.closest('#tab-soil, #tab-tree, #tab-photo')) {
       markFormDirty();
       scheduleDraftSave();   // 임목·특이사항 등 모든 입력을 1초 뒤 임시저장
-      if (t.id === 'soil-x' || t.id === 'soil-y') onCoordTyped();
-      else if (t.id !== 'soil-plot-no') markSurveyStarted();
+      if (t.id !== 'soil-plot-no') markSurveyStarted();
     }
   }, true);
 });
+// ====== 조사지번호 먼저 고르기 ======
+const PLOT_FIRST = '#tab-soil input, #tab-soil select, #tab-soil textarea, #tab-soil button, #tab-soil label, #tab-tree input, #tab-tree select, #tab-tree textarea, #tab-tree button, #tab-tree label';
+const PLOT_FIRST_OK = '#soil-plot-no, .gps-btn, #custom-plot-dropdown, [readonly]';
+function noPlotYet() { return !(document.getElementById('soil-plot-no').value || '').trim(); }
+function warnPlotFirst() { showToast('⚠️ 조사지번호를 먼저 선택해주세요', 'error'); }
+function initPlotFirst() {
+  const inp = document.getElementById('soil-plot-no');
+  const update = () => document.body.classList.toggle('no-plot', noPlotYet());
+  // 번호 칸은 여러 곳에서 코드로 바뀌므로, 값이 바뀌는 순간마다 함께 갱신
+  const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  Object.defineProperty(inp, 'value', { configurable: true, get() { return d.get.call(this); }, set(v) { d.set.call(this, v); update(); } });
+  inp.addEventListener('input', update);
+  update();
+  // 막힌 칸을 누르면 안내
+  document.addEventListener('click', e => {
+    if (!noPlotYet() || !e.target.closest || !e.target.closest('#tab-soil, #tab-tree, #tab-photo') || e.target.closest(PLOT_FIRST_OK)) return;
+    const hit = [...document.querySelectorAll(PLOT_FIRST)].some(el => {
+      if (el.matches(PLOT_FIRST_OK) || (el.tagName === 'LABEL' && !el.querySelector('input'))) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    });
+    if (hit) warnPlotFirst();
+  });
+  // 키보드의 '다음'으로 들어가는 것도 막음
+  document.addEventListener('focusin', e => {
+    if (noPlotYet() && e.target.matches(PLOT_FIRST) && !e.target.matches(PLOT_FIRST_OK)) { e.target.blur(); warnPlotFirst(); }
+  });
+}
 function updatePendingBar() {
   const bar = document.getElementById('pending-bar');
   if (!bar) return;
@@ -2453,6 +2537,7 @@ document.addEventListener('DOMContentLoaded', () => {
   buildTreeTable();
   loadSettings();
   startAccessCheck();   // 접속 비밀번호
+  initPlotFirst();      // 조사지번호를 먼저 고르게 함
   startGPS();
   setTodayDate();
   loadDefaults();
@@ -3271,6 +3356,8 @@ async function saveData() {
   }
   if (!document.getElementById('soil-x').value.trim() || !document.getElementById('soil-y').value.trim()) {
     if (!confirm('좌표가 비어 있습니다. 그래도 저장할까요?')) return;
+  } else if (!inKoreaLand(coordsFromSoilRow(getSoilData()))) {
+    if (!confirm('좌표가 우리나라 범위를 벗어났습니다.\n조사지에서 [GPS 갱신]을 눌러주세요.\n\n그래도 저장할까요?')) return;
   }
   _saveBusy = true;
   const btn = document.getElementById('save-btn');
@@ -3289,7 +3376,7 @@ async function saveData() {
     const existingIdx = records.findIndex(r => r.plotNo === plotNo);
     const existingRec2 = existingIdx !== -1 ? records[existingIdx] : null;
 
-    // 저장한 좌표는 그 뒤로 이동해도 바뀌지 않음 (숙소에서 수정해도 현장 좌표 유지, 직접 고친 값은 반영)
+    // 저장한 좌표는 그 뒤로 이동해도 바뀌지 않음 (숙소에서 수정해도 현장 좌표 유지)
     if (soilRow[8] && soilRow[9]) _coordMode = 'locked';
 
     // 수정 모드: 기존에 업로드된 사진 목록 유지, 새로 추가된 사진만 uploaded:false
@@ -3461,8 +3548,8 @@ function wgs84ToEpsg5186(lat, lng) {
 
 // ====== 좌표 확정 ======
 // 'live'   : 아직 확정 전 — GPS가 움직이는 대로 X/Y가 바뀜
-// 'locked' : 확정됨 — 이동해도 안 바뀜 (중앙_울폐도 촬영 / 직접 입력 / 저장된 기록 불러오기)
-// 'hold'   : GPS를 못 잡아 빈칸으로 둔 상태 — [GPS 갱신]이나 직접 입력으로 채움
+// 'locked' : 확정됨 — 이동해도 안 바뀜 (중앙_울폐도 촬영 / [GPS 갱신] / 저장된 기록 불러오기). X·Y는 손으로 고칠 수 없음
+// 'hold'   : GPS를 못 잡아 빈칸으로 둔 상태 — [GPS 갱신]으로 채움
 let _coordMode = 'live';
 let _lastFix = null;                 // 마지막으로 받은 위치 {x, y, acc, t}
 const FIX_FRESH_MS = 20000;          // 이 시간 안에 받은 위치만 '지금 위치'로 인정
@@ -3478,11 +3565,6 @@ function lockCoords(x, y, msg) {
   markFormDirty();
   saveDraft();
   showToast(msg, 'success');
-}
-function onCoordTyped() {
-  const x = document.getElementById('soil-x').value.trim(), y = document.getElementById('soil-y').value.trim();
-  _coordMode = (x || y) ? 'locked' : 'hold';
-  scheduleDraftSave();
 }
 // 지금 위치를 구함. 못 구하면 null
 let _lastGpsErr = 0;
@@ -3556,7 +3638,7 @@ async function confirmCoordsAtCenter(source, file) {
   const changed = () => gen !== _formGen || _coordMode === 'locked';
   const hold = () => {
     _coordMode = 'hold'; setCoordFields('', ''); saveDraft();
-    showToast('좌표는 빈칸입니다. 조사지에서 [GPS 갱신]을 누르거나 X·Y를 직접 입력해주세요', 'info');
+    showToast('좌표는 빈칸입니다. 조사지에서 [GPS 갱신]을 눌러주세요', 'info');
   };
   if (source === 'gallery') {
     // 불러온 사진: 찍은 장소가 사진에 적혀 있으면 그 위치를 사용
@@ -3719,6 +3801,7 @@ function photoSaveFailed(err) {
 function handleMovePhoto(event, i, source) {
   const file = event.target.files[0];
   if (!file) return;
+  if (noPlotYet()) { _photoProcessing = false; event.target.value = ''; warnPlotFirst(); return; }
   const gen = _formGen;
   markFormDirty(); markSurveyStarted();
   const plotNo = document.getElementById('soil-plot-no')?.value || 'NOPLOT';
@@ -3870,8 +3953,7 @@ function toggleMovePhotoCard(fromUserAction) {
 
 function getGPS() {
   if (!navigator.geolocation) {
-    document.getElementById('gps-display').textContent = 'GPS 미지원 — X·Y 직접 입력하세요';
-    document.getElementById('gps-accuracy').textContent = '수동 입력 모드';
+    document.getElementById('gps-display').textContent = 'GPS를 쓸 수 없는 기기입니다';
     return;
   }
   if (_coordMode === 'locked' && !confirm('이미 확정된 좌표가 있습니다.\n지금 위치로 바꾸시겠습니까?')) return;
@@ -3890,13 +3972,12 @@ function getGPS() {
       else lockCoords(_lastFix.x, _lastFix.y, '📍 지금 위치로 좌표가 확정되었습니다 (오차 약 ' + Math.round(_lastFix.acc) + 'm)');
     },
     err => {
-      badge.textContent = 'GPS 수동';
+      badge.textContent = 'GPS 대기';
       badge.className = 'topbar-badge badge-warn';
-      // 권한 오류 또는 기타 오류 → 수동 입력 안내
-      document.getElementById('gps-display').textContent = 'GPS 수신 실패 — X·Y 값을 직접 입력하세요';
-      document.getElementById('gps-accuracy').textContent = '수동 입력 모드 (아래 칸에 직접 입력)';
-      document.getElementById('soil-x').focus();
-      showToast('GPS 수신 실패 — X·Y 값을 직접 입력하세요', 'info');
+      const why = err.code === 1 ? '위치 권한이 꺼져 있습니다. 폰 설정에서 위치를 허용해주세요' : 'GPS를 잡지 못했습니다. 하늘이 트인 곳에서 [GPS 갱신]을 다시 눌러주세요';
+      document.getElementById('gps-display').textContent = 'GPS 수신 실패';
+      document.getElementById('gps-accuracy').textContent = why;
+      showToast(why, 'info');
     },
     { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
   );
@@ -4205,6 +4286,7 @@ function updatePhotoNames() {
 let _sheetState = null; // { type: 'photo'|'move', idx, state: 'empty'|'filled' }
 
 function openPhotoSheet(state, type, idx, slotName) {
+  if (noPlotYet()) { warnPlotFirst(); return; }
   _sheetState = { state, type, idx };
   const label  = document.getElementById('photo-sheet-label');
   const btn1   = document.getElementById('photo-sheet-btn1');
@@ -4424,6 +4506,7 @@ let _photoProcessing = false; // 동시 처리 방지
 function handlePhoto(event, idx, source) {
   const file = event.target.files[0];
   if (!file) return;
+  if (noPlotYet()) { _photoProcessing = false; event.target.value = ''; warnPlotFirst(); return; }
 
   if (_photoProcessing) {
     showToast('이전 사진 처리 중입니다. 잠시 후 다시 시도해주세요.', 'info');
@@ -5527,7 +5610,7 @@ function _doReset() {
   try { updateUploadBtn(); } catch (e) {}
   // 설정탭 입력값 제외하고 초기화
   const KEEP_IDS = ['setting-script-url', 'setting-drive-folder', 'setting-team-code', 'setting-team-code-top'];
-  const RESET_READONLY = ['soil-basin', 'soil-basin-code']; // readonly지만 초기화 필요한 항목
+  const RESET_READONLY = ['soil-basin', 'soil-basin-code', 'soil-x', 'soil-y']; // readonly지만 초기화 필요한 항목
   document.querySelectorAll('input[type=text], input[type=number], textarea').forEach(el => {
     if (KEEP_IDS.includes(el.id)) return;
     if (el.readOnly && !RESET_READONLY.includes(el.id)) return;
@@ -5805,6 +5888,8 @@ function epsg5186ToWgs84(x, y) {
   }
   return { lat, lng };
 }
+// 우리나라 땅이 있는 범위인지 (마라도~고성, 백령도~독도)
+function inKoreaLand(g) { return !!g && g.lat >= 33 && g.lat <= 38.7 && g.lng >= 124.5 && g.lng <= 132; }
 function coordsFromSoilRow(soilRow) {
   if (!soilRow) return null;
   const sx = String(soilRow[8] == null ? '' : soilRow[8]).trim();
@@ -5910,21 +5995,28 @@ async function doUploadOne(id) {
   const folderId = localStorage.getItem('drive_folder') || MASTER_DRIVE_FOLDER;
   _uploadingPlot = plotNo;
   const gpsCoords = coordsFromSoilRow(rec.soilRow);
+  // 시트에 보여줄 업로드 현황. final은 이 조사지의 마지막 요청에만 붙음
+  const progress = final => {
+    const list = (getRecord(id) || rec).photoList || [];
+    return { photoTotal: list.length, photoDone: list.filter(p => p.uploaded).length + (final === 'photo' ? 1 : 0), final: !!final };
+  };
+  const reportStatus = () => sendToScript(scriptUrl, { type: 'status', plotNo, ...progress(false) }).catch(() => {});
+  const noPhotoLeft = () => !(rec.photoList || []).some(p => !p.uploaded);
   try {
     if (_stopRequested) return { status: 'stopped' };
     if (!rec.soilUploaded && rec.soilRow) {
-      await sendToScript(scriptUrl, { type: 'soil', row: rec.soilRow, overwrite: true });
+      await sendToScript(scriptUrl, { type: 'soil', row: rec.soilRow, overwrite: true, ...progress(noPhotoLeft() && !(rec.treeRows && rec.treeRows.length > 0)) });
       rec = patchRecord(id, r => { r.soilUploaded = true; }) || rec;
     }
     if (_stopRequested) return { status: 'stopped' };
     if (!rec.treeUploaded && rec.treeRows && rec.treeRows.length > 0) {
-      await sendToScript(scriptUrl, { type: 'tree', rows: rec.treeRows, overwrite: true });
+      await sendToScript(scriptUrl, { type: 'tree', rows: rec.treeRows, overwrite: true, ...progress(noPhotoLeft()) });
       rec = patchRecord(id, r => { r.treeUploaded = true; }) || rec;
     }
     const pending = (rec.photoList || []).filter(p => !p.uploaded);
     let done = 0; const missingPhotos = [];
     for (const p of pending) {
-      if (_stopRequested) return { status: 'stopped' };
+      if (_stopRequested) { await reportStatus(); return { status: 'stopped' }; }
       const isMove = p.filename.includes('기존현황');
       const slotIdx = isMove
         ? ['N_기존현황','E_기존현황','S_기존현황','W_기존현황'].findIndex(s => p.filename.includes('(' + s + ')'))
@@ -5941,7 +6033,7 @@ async function doUploadOne(id) {
       const shotGps = (await getPhotoGps(isMove ? idbMoveOrigKey(plotNo, slotIdx) : idbOrigKey(plotNo, slotIdx), rev)) || gpsCoords;
       if (shotGps) base64 = addGpsExif(base64, shotGps.lat, shotGps.lng);
       // 드라이브에 같은 이름이 이미 있어도 새 사진으로 덮어씀 (서버가 같은 파일명은 덮어쓰기)
-      await sendToScript(scriptUrl, { type: 'photo', base64, filename: p.filename, plotNo, teamCode, weekCode, folderId });
+      await sendToScript(scriptUrl, { type: 'photo', base64, filename: p.filename, plotNo, teamCode, weekCode, folderId, ...progress(done === pending.length - 1 ? 'photo' : false) });
       patchRecord(id, r => { const ph = (r.photoList || []).find(x => x.filename === p.filename); if (ph) { ph.uploaded = true; ph.rev = rev; } });
       done++;
     }
@@ -5955,6 +6047,7 @@ async function doUploadOne(id) {
       markPlotDoneInDropdown(plotNo);
       return { status: 'ok' };
     }
+    if (missingPhotos.length > 0) await reportStatus();
     if (missingPhotos.length > 0) return { status: 'nophoto', photos: missingPhotos };
     return { status: 'fail', msg: '' };
   } catch (e) {
