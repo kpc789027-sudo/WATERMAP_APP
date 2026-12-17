@@ -1139,21 +1139,24 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         &nbsp;&nbsp;&nbsp;※ G열(조사팀)이 앱에서 고른 팀과 같은 행만 앱에 나옵니다. H열(주차)은 드라이브의 주차 폴더 이름이 됩니다<br>
         &nbsp;&nbsp;&nbsp;※ I열에 '완료'라고 쓰면 그 조사지는 앱에 나오지 않습니다. 조사지가 모두 '완료'인 팀은 팀 목록에도 나오지 않습니다. 열을 중간에 끼워 넣지 마세요<br>
         ③ 상단 메뉴 → 확장 프로그램 → Apps Script<br>
+        ※ '접속관리' 시트를 만들고 A1칸에 '접속 비밀번호', B1칸에 비밀번호를 적습니다. B1이 비어 있으면 앱에서 불러오기와 업로드가 되지 않습니다<br>
         ④ 기존 코드를 모두 지우고 아래 코드 전체 붙여넣기 → 저장<br>
         ⑤ 배포 → <strong>배포 관리</strong> → 기존 배포의 연필(수정) → 버전: <strong>새 버전</strong> → 배포<br>
         ⑥ <strong>'새 배포'는 누르지 마세요.</strong> 웹앱 주소가 바뀌어 앱이 새 코드에 연결되지 않습니다<br>
         <span style="color:var(--text-sub);">※ 헤더(항목명)는 첫 저장 시 자동으로 생성됩니다</span>
       </div>
       <div style="background:var(--gray-bg);border-radius:var(--radius-sm);padding:10px;font-family:monospace;font-size:11px;color:var(--text);line-height:1.7;overflow-x:auto;white-space:pre;" id="apps-script-code">// =============================================
-// 산림 현장조사 전자야장 - Apps Script (V23)
+// 산림 현장조사 전자야장 - Apps Script (V24)
 // 수정: 시트가 커져도 느려지지 않게 필요한 열만 읽음, 잠금을 풀기 전에 기록 완료,
-//       조회도 통행증 확인, 새 사진은 링크 공개 안 함(폴더를 공유받은 사람만)
+//       조회도 통행증 확인, 새 사진은 링크 공개 안 함(폴더를 공유받은 사람만),
+//       접속 비밀번호 확인('접속관리' 시트 B1칸. 바꾸면 예전 비밀번호는 바로 못 씀)
 // =============================================
 
 const SOIL_SHEET  = '현장조사(입지 및 토양)';
 const TREE_SHEET  = '현장조사(임목)';
 const PHOTO_SHEET = '사진목록';
 const PLOT_SHEET  = '조사팀관리';
+const ACCESS_SHEET = '접속관리';   // B1칸에 접속 비밀번호
 // FOLDER_ID는 HTML 설정탭에서 payload.folderId로 전달받아 사용합니다
 
 // =============================================
@@ -1208,6 +1211,18 @@ const APP_ACCESS_TOKEN = 'wm-2f4aa91d1e3254aa01360f67f09e7d9e48d4afff2c8a3c3e';
 // 잠금 대기 최대 시간(밀리초) — 이 시간 동안 다른 요청 때문에 못 들어가면 error를 돌려줌
 const LOCK_WAIT_MS = 25000;
 
+// 접속 비밀번호 확인. 맞으면 '', 아니면 앱에 보여줄 안내
+// 시트가 숫자 앞자리의 0을 지워 저장해도 맞도록, 앞자리 0과 빈칸은 빼고 비교
+function checkAccess(ss, code) {
+  const norm = v =&gt; (v === null || v === undefined ? '' : v).toString().replace(/\s/g, '').replace(/^0+(?=.)/, '');
+  const sheet = ss.getSheetByName(ACCESS_SHEET);
+  const saved = sheet ? norm(sheet.getRange(1, 2, 1, 1).getValues()[0][0]) : '';
+  if (!saved) return "접속 비밀번호가 아직 없습니다. 관리자가 구글시트 '접속관리'의 B1칸에 적어야 합니다";
+  if (norm(code) === saved) return '';
+  Utilities.sleep(1000);   // 마구 넣어 보는 것을 늦춤
+  return '접속 비밀번호가 맞지 않습니다';
+}
+
 function doPost(e) {
   // CORS 허용
   const output = (obj) =&gt; ContentService
@@ -1232,6 +1247,8 @@ function doPost(e) {
     }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const denied = checkAccess(ss, payload.code);
+    if (denied) return output({ status: 'error', message: denied });
     if (payload.type === 'read') return handleRead(ss, payload);   // 팀 목록·포인트·완료 목록 조회
     let result = { status: 'ok' };
 
@@ -1492,6 +1509,8 @@ function isOpenPlot(r) {
 
 function handleRead(ss, params) {
   const action = params.action;
+
+  if (action === 'checkCode') return json({ status: 'ok' });   // 여기까지 왔으면 비밀번호가 맞음
 
   if (action === 'getTeams') {
     const sheet = ss.getSheetByName(PLOT_SHEET);
@@ -1770,6 +1789,68 @@ function askDialog(msg, yesText, noText) {
   }));
   _askQueue = run.then(() => {}, () => {});
   return run;
+}
+
+// ====== 접속 비밀번호 ======
+// 처음 한 번 입력하면 폰이 기억함. 확인은 서버(구글시트 '접속관리')가 하며 앱 파일에는 비밀번호가 없음
+const ACCESS_ERR = /접속 비밀번호/;
+function getAccessCode() { return localStorage.getItem('access_code') || ''; }
+let _accessAsk = null;
+function _accessDialog(msg) {
+  return new Promise(resolve => {
+    const wrap = document.createElement('div');
+    wrap.id = 'access-dialog';
+    wrap.style.cssText = 'position:fixed;inset:0;z-index:10002;background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;padding:20px;';
+    // 조사 내용 입력으로 오해하지 않게 (임시저장·수정 표시 방지)
+    ['input', 'change'].forEach(t => wrap.addEventListener(t, e => e.stopPropagation()));
+    const box = document.createElement('div');
+    box.style.cssText = 'background:var(--white);color:var(--text);border-radius:16px;padding:22px 18px 18px;width:100%;max-width:420px;';
+    const txt = document.createElement('div');
+    txt.style.cssText = 'font-size:18px;font-weight:700;line-height:1.5;text-align:center;white-space:pre-line;margin-bottom:14px;';
+    txt.textContent = msg;
+    const inp = document.createElement('input');
+    inp.type = 'search'; inp.autocomplete = 'off'; inp.setAttribute('autocapitalize', 'none');
+    inp.setAttribute('aria-label', '접속 비밀번호');
+    inp.style.cssText = 'width:100%;box-sizing:border-box;height:56px;font-size:24px;font-weight:700;text-align:center;border:2px solid var(--green);border-radius:10px;margin-bottom:14px;background:var(--white);color:var(--text);';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;';
+    const done = v => { wrap.remove(); resolve(v); };
+    [['확인', () => { const v = inp.value.trim(); if (v) done(v); else inp.focus(); }, 'var(--green)', 'white'], ['나중에', () => done(null), 'var(--gray-bg)', 'var(--text)']].forEach(([label, fn, bg, fg]) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = label; b.onclick = fn;
+      b.style.cssText = 'flex:1;min-height:54px;padding:12px 8px;border:none;border-radius:10px;font-size:17px;font-weight:700;cursor:pointer;background:' + bg + ';color:' + fg + ';';
+      row.appendChild(b);
+    });
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') row.firstChild.click(); });
+    box.appendChild(txt); box.appendChild(inp); box.appendChild(row); wrap.appendChild(box);
+    document.body.appendChild(wrap);
+  });
+}
+// 비밀번호를 묻고 서버에 확인. 맞으면 true, [나중에]를 누르면 false
+function askAccessCode(msg) {
+  if (_accessAsk) return _accessAsk;
+  _accessAsk = (async () => {
+    let text = (msg ? msg + '\n\n' : '') + '접속 비밀번호를 입력해주세요';
+    while (true) {
+      const code = await _accessDialog(text);
+      if (code === null) return false;
+      showToast('비밀번호 확인 중...', 'info');
+      try {
+        await sendToScript(localStorage.getItem('script_url') || MASTER_SCRIPT_URL, { type: 'read', action: 'checkCode', code });
+      } catch (e) {
+        const m = (e && e.message) || '';
+        if (ACCESS_ERR.test(m)) { text = m + '\n\n접속 비밀번호를 다시 입력해주세요'; continue; }
+        // 신호가 없으면 일단 기억해 두고, 불러오기나 업로드할 때 서버가 확인
+        localStorage.setItem('access_code', code);
+        showToast('비밀번호를 저장했습니다. 신호가 잡히면 확인합니다', 'info');
+        return true;
+      }
+      localStorage.setItem('access_code', code);
+      showToast('✅ 비밀번호가 확인되었습니다', 'success');
+      return true;
+    }
+  })().finally(() => { _accessAsk = null; });
+  return _accessAsk;
 }
 
 // 화면이 다른 조사지로 바뀔 때마다 1씩 증가 — 늦게 끝난 사진 작업이 다른 조사지 화면에 끼어드는 것을 막음
@@ -2174,7 +2255,7 @@ function clearUploadedOrigKeys(rec) {
     const key = isMove ? idbMoveOrigKey(rec.plotNo, i) : idbOrigKey(rec.plotNo, i);
     _idbEnqueue(async () => {
       const cur = await _idbGetRaw(key);
-      if (cur && (cur.rev || null) === (p.rev || null)) await _idbDeleteRaw(key);
+      if (cur && (cur.rev || null) === (p.rev || null)) { await _idbDeleteRaw(key); _writePhotoGps(key, null); }
     }).catch(() => {});
   });
 }
@@ -2382,6 +2463,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 이제 실패한 업로드는 저장목록의 "재업로드" 버튼을 눌러 사람이 직접 처리함.
     // 앱 시작 시 완료 목록 자동 갱신
     setTimeout(() => syncCompletedPlots(), 3000);
+  if (!getAccessCode()) setTimeout(() => { if (!getAccessCode()) askAccessCode(''); }, 500);   // 처음 한 번만
   });
   updateOnlineStatus();
   updateSyncBadge();
@@ -3282,7 +3364,7 @@ function sendToScript(scriptUrl, payload) {
   return fetchWithTimeout(scriptUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ ...payload, token: APP_ACCESS_TOKEN })
+    body: JSON.stringify({ code: getAccessCode(), ...payload, token: APP_ACCESS_TOKEN })
   }).then(function(r) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
@@ -3306,7 +3388,14 @@ function sendToScript(scriptUrl, payload) {
 
 // 구글시트 조회 (팀 목록, 포인트, 완료 목록). 통행증을 함께 보내고, 실패하면 예외
 function readFromScript(scriptUrl, action, params, silent) {
-  return sendToScript(scriptUrl, { type: 'read', action, ...(params || {}) }).catch(function(e) {
+  const send = () => sendToScript(scriptUrl, { type: 'read', action, ...(params || {}) });
+  return send().catch(async function(e) {
+    if (!silent && ACCESS_ERR.test((e && e.message) || '')) {
+      if (await askAccessCode(getAccessCode() ? e.message : '')) return send();
+      showToast('🔒 접속 비밀번호를 입력해야 불러올 수 있습니다', 'error');
+    }
+    throw e;
+  }).catch(function(e) {
     if (!silent && /인증|unknown type/.test((e && e.message) || '')) showToast('❌ 앱과 서버 버전이 다릅니다. 앱을 완전히 껐다가 다시 켜주세요', 'error');
     throw e;
   });
@@ -3389,6 +3478,58 @@ function getFreshFix() {
     );
   });
 }
+// ====== 사진별 촬영 위치 ======
+// 사진마다 찍은 순간의 위치를 따로 기록했다가 업로드할 때 그 사진에 넣음. 위치를 모르면 조사지 중앙 좌표를 넣음
+// 저장 모양: { 사진키: { rev, lat, lng } } — rev가 같은 사진에만 사용 (다시 찍으면 새 위치로 바뀜)
+const PHOTO_GPS_WAIT_MS = 10000;     // 사진을 찍은 뒤 새 위치를 기다리는 최대 시간
+const PHOTO_GPS_MAX_ACC = 100;       // 오차가 이보다 크면(m) 쓰지 않음
+const _photoGpsWait = {};            // 위치를 아직 찾는 중인 사진
+let _fixWaiters = [];                // 다음에 들어오는 쓸 만한 위치를 기다리는 사진들
+function _usableGps(g) {
+  return !!g && g.lat >= 32 && g.lat <= 39.5 && g.lng >= 123 && g.lng <= 132.5 && !(g.acc > PHOTO_GPS_MAX_ACC);
+}
+function _readPhotoGps() { try { return JSON.parse(localStorage.getItem('photo_gps') || '{}'); } catch (e) { return {}; } }
+function _writePhotoGps(key, val) {
+  try {
+    const m = _readPhotoGps();
+    if (val) m[key] = val; else delete m[key];
+    localStorage.setItem('photo_gps', JSON.stringify(m));
+  } catch (e) { console.warn('사진 위치 기록 실패 — 중앙 좌표를 사용합니다', e); }
+}
+// 사진이 들어온 순간 호출. near: 방금 전까지 받은 위치, done: 새로 구한 위치(없으면 null)
+function locatePhoto(source, file) {
+  const fromFile = readExifGps(file);   // 사진 파일에 촬영 위치가 적혀 있으면 그것이 가장 정확
+  if (source === 'gallery') return { near: null, done: fromFile };   // 불러온 사진에 지금 위치를 넣으면 안 됨
+  const near = _lastFix && Date.now() - _lastFix.t <= FIX_FRESH_MS && _usableGps(_lastFix) ? { lat: _lastFix.lat, lng: _lastFix.lng } : null;
+  const now = new Promise(resolve => {
+    if (!navigator.geolocation) { resolve(null); return; }
+    _fixWaiters.push(resolve);          // 앱이 계속 받고 있는 GPS에서 먼저 들어와도 사용
+    setTimeout(() => resolve(null), PHOTO_GPS_WAIT_MS + 1000);
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        const c = pos.coords;
+        applyGPS(c.latitude, c.longitude, c.accuracy);   // 쓸 만한 위치면 기다리던 사진에 전달됨
+      },
+      err => { if (err.code === 1) resolve(null); },     // 권한이 꺼져 있으면 기다리지 않음
+      { enableHighAccuracy: true, timeout: PHOTO_GPS_WAIT_MS, maximumAge: 0 }
+    );
+  });
+  return { near, done: fromFile.then(g => g || now) };
+}
+function recordPhotoGps(key, rev, loc) {
+  _writePhotoGps(key, loc.near ? { rev, lat: loc.near.lat, lng: loc.near.lng } : { rev });
+  const p = loc.done.then(g => {
+    const cur = _readPhotoGps()[key];
+    if (g && cur && cur.rev === rev) _writePhotoGps(key, { rev, lat: g.lat, lng: g.lng });
+  }).catch(() => {}).then(() => { if (_photoGpsWait[key] === p) delete _photoGpsWait[key]; });
+  _photoGpsWait[key] = p;
+}
+async function getPhotoGps(key, rev) {
+  if (_photoGpsWait[key]) await _photoGpsWait[key];
+  const g = _readPhotoGps()[key];
+  return g && rev && g.rev === rev && _usableGps(g) ? { lat: g.lat, lng: g.lng } : null;
+}
+
 // 중앙_울폐도 사진이 들어왔을 때 좌표 확정
 async function confirmCoordsAtCenter(source, file) {
   if (_coordMode === 'locked') return;      // 이미 확정된 좌표는 다시 찍어도 안 바뀜
@@ -3450,7 +3591,8 @@ async function readExifGps(file) {
 
 function applyGPS(lat, lng, acc) {
   const { x, y } = wgs84ToEpsg5186(lat, lng);
-  _lastFix = { x, y, acc, t: Date.now() };
+  _lastFix = { x, y, acc, lat, lng, t: Date.now() };
+  if (_usableGps(_lastFix)) _fixWaiters.splice(0).forEach(f => f({ lat, lng, acc }));
   document.getElementById('gps-display').textContent = 'X: ' + x.toFixed(2) + '  Y: ' + y.toFixed(2);
   document.getElementById('gps-accuracy').textContent = 'WGS84: ' + lat.toFixed(6) + ', ' + lng.toFixed(6) + '  |  ±' + acc.toFixed(1) + 'm';
   if (_coordMode === 'live') setCoordFields(x.toFixed(2), y.toFixed(2));   // 확정된 좌표는 건드리지 않음
@@ -3562,6 +3704,7 @@ function handleMovePhoto(event, i, source) {
   markFormDirty(); markSurveyStarted();
   const plotNo = document.getElementById('soil-plot-no')?.value || 'NOPLOT';
   const filename = plotNo + '(' + MOVE_PHOTO_SLOTS[i] + ').jpg';
+  const loc = locatePhoto(source, file);   // 찍은 순간의 위치
 
   // 안전장치: 30초 후 강제 해제
   const _safetyTimerM = setTimeout(() => { _photoProcessing = false; }, 5000);
@@ -3609,7 +3752,9 @@ function handleMovePhoto(event, i, source) {
       // 조사지번호로 네임스페이스된 키에만 저장 (다른 조사지와 절대 섞이지 않음)
       // 폰에 실제로 저장된 것을 확인한 뒤에만 '사진 있음'으로 표시
       try {
-        await idbSet(idbMoveOrigKey(plotNo, i), { base64: base64m, filename, rev: Date.now() + '_' + Math.random() });
+        const rev = Date.now() + '_' + Math.random();
+        await idbSet(idbMoveOrigKey(plotNo, i), { base64: base64m, filename, rev });
+        recordPhotoGps(idbMoveOrigKey(plotNo, i), rev, loc);
       } catch (saveErr) {
         clearTimeout(_safetyTimerM);
         _photoProcessing = false;
@@ -4275,6 +4420,7 @@ function handlePhoto(event, idx, source) {
 
   const plotNo = document.getElementById('soil-plot-no').value || 'NOPLOT';
   const filename = plotNo + '(' + PHOTO_SLOTS[idx] + ').jpg';
+  const loc = locatePhoto(source, file);   // 찍은 순간의 위치
   const PORTRAIT_SLOTS = ['전토심', '토양단면'];
   const isPortrait = PORTRAIT_SLOTS.includes(PHOTO_SLOTS[idx]);
 
@@ -4334,7 +4480,9 @@ function handlePhoto(event, idx, source) {
       // 조사지번호로 네임스페이스된 키에만 저장 (다른 조사지와 절대 섞이지 않음)
       // 폰에 실제로 저장된 것을 확인한 뒤에만 '사진 있음'으로 표시
       try {
-        await idbSet(idbOrigKey(plotNo, idx), { base64, filename, rev: Date.now() + '_' + Math.random() });
+        const rev = Date.now() + '_' + Math.random();
+        await idbSet(idbOrigKey(plotNo, idx), { base64, filename, rev });
+        recordPhotoGps(idbOrigKey(plotNo, idx), rev, loc);
       } catch (saveErr) {
         clearTimeout(_safetyTimer);
         _photoProcessing = false;
@@ -5770,8 +5918,9 @@ async function doUploadOne(id) {
       }
       if (!base64) { console.warn('원본 사진 없음 —', p.filename); missingPhotos.push(slotIdx < 0 ? p.filename : (isMove ? MOVE_PHOTO_SLOTS_LABEL : PHOTO_SLOTS_LABEL)[slotIdx]); continue; }
       showToast('📷 ' + plotNo + ' 사진 업로드 중... ' + (done + 1) + '/' + pending.length, 'info');
-      // 저장된 조사지 좌표가 있으면 사진에 GPS 좌표를 넣음 (없거나 이상하면 그대로)
-      if (gpsCoords) base64 = addGpsExif(base64, gpsCoords.lat, gpsCoords.lng);
+      // 그 사진을 찍은 위치를 넣음. 모르면 조사지 중앙 좌표, 그것도 없으면 그대로
+      const shotGps = (await getPhotoGps(isMove ? idbMoveOrigKey(plotNo, slotIdx) : idbOrigKey(plotNo, slotIdx), rev)) || gpsCoords;
+      if (shotGps) base64 = addGpsExif(base64, shotGps.lat, shotGps.lng);
       // 드라이브에 같은 이름이 이미 있어도 새 사진으로 덮어씀 (서버가 같은 파일명은 덮어쓰기)
       await sendToScript(scriptUrl, { type: 'photo', base64, filename: p.filename, plotNo, teamCode, weekCode, folderId });
       patchRecord(id, r => { const ph = (r.photoList || []).find(x => x.filename === p.filename); if (ph) { ph.uploaded = true; ph.rev = rev; } });
@@ -5791,6 +5940,9 @@ async function doUploadOne(id) {
     return { status: 'fail', msg: '' };
   } catch (e) {
     console.warn('업로드 실패:', plotNo, e);
+    if (ACCESS_ERR.test((e && e.message) || '')) {
+      askAccessCode(getAccessCode() ? e.message : '').then(ok => { if (ok) showToast('업로드를 다시 눌러주세요', 'info'); });
+    }
     return { status: 'fail', msg: (e && e.message) || '' };
   }
 }
@@ -5812,6 +5964,7 @@ function showMissingPhotos(items) {
 function _failMessage(plotNo, r) {
   if (r.status === 'nophoto') return '⚠️ ' + plotNo + ' 사진 ' + r.photos.length + '장을 다시 찍어야 합니다';
   if (r.status === 'stopped') return '⛔ ' + plotNo + ' 업로드를 중지했습니다. 올라간 부분은 저장되어 있고 나머지는 나중에 이어서 올릴 수 있습니다';
+  if (ACCESS_ERR.test(r.msg || '')) return '🔒 ' + plotNo + ' 업로드하지 못했습니다. 접속 비밀번호가 필요합니다 (조사 내용은 폰에 저장되어 있습니다)';
   if (/인증/.test(r.msg || '')) return '❌ 인증 실패 — 앱과 서버 버전이 맞는지 확인해주세요';
   return '⚠️ ' + plotNo + ' 업로드 실패' + (r.msg ? ' (' + r.msg + ')' : '') + ' — 신호가 약하면 저장목록에서 나중에 다시 업로드해주세요';
 }
@@ -5923,9 +6076,11 @@ async function deleteRecord(id) {
   const pn = target.plotNo;
   for (let i = 0; i < 12; i++) {
     idbDelete(idbOrigKey(pn, i)).catch(() => {});
+    _writePhotoGps(idbOrigKey(pn, i), null);
   }
   for (let i = 0; i < 4; i++) {
     idbDelete(idbMoveOrigKey(pn, i)).catch(() => {});
+    _writePhotoGps(idbMoveOrigKey(pn, i), null);
   }
 
   const updated = records.filter(r => r.id !== id);
