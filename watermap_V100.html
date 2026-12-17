@@ -3598,8 +3598,9 @@ function _writePhotoGps(key, val) {
   } catch (e) { console.warn('사진 위치 기록 실패 — 중앙 좌표를 사용합니다', e); }
 }
 // 사진이 들어온 순간 호출. near: 방금 전까지 받은 위치, done: 새로 구한 위치(없으면 null)
-function locatePhoto(source, file) {
-  const fromFile = readExifGps(file);   // 사진 파일에 촬영 위치가 적혀 있으면 그것이 가장 정확
+// opened: 사진을 다 연 뒤에 파일을 넘겨주는 약속. 갤럭시에서는 사진을 열기 전에 파일을 건드리면 못 열 수 있어 순서를 지킴
+function locatePhoto(source, opened) {
+  const fromFile = opened.then(readExifGps);   // 사진 파일에 촬영 위치가 적혀 있으면 그것이 가장 정확
   if (source === 'gallery') return { near: null, done: fromFile };   // 불러온 사진에 지금 위치를 넣으면 안 됨
   const near = _lastFix && Date.now() - _lastFix.t <= FIX_FRESH_MS && _usableGps(_lastFix) ? { lat: _lastFix.lat, lng: _lastFix.lng } : null;
   const now = new Promise(resolve => {
@@ -3807,7 +3808,7 @@ async function rereadPhoto(file) {
   return { err };
 }
 // 끝내 못 연 사진의 이유를 알려줌. err가 있으면 폰에서 파일을 읽지 못한 것
-async function showPhotoReadFail(file, err) {
+async function showPhotoReadFail(file, err, pickAgain) {
   let heic = /hei[cf]/i.test(file.type + ' ' + (file.name || ''));
   if (!err) {
     try { heic = /^ftyp(hei|hev|mif1|msf1)/.test(String.fromCharCode(...new Uint8Array(await file.slice(4, 12).arrayBuffer()))); } catch (e) {}
@@ -3815,7 +3816,12 @@ async function showPhotoReadFail(file, err) {
   const msg = heic ? '고효율(HEIC) 사진이라\n열 수 없습니다.\n\n[사진 촬영]으로 찍거나\n카메라 설정에서 고효율을 끄고\n새로 찍어 불러와주세요.'
     : err ? '이 사진을 읽지 못했습니다.\n폰에 없고 클라우드에만 있는\n사진일 수 있습니다.\n\n폰에 내려받은 뒤\n다시 불러와주세요.'
     : '사진으로 열 수 없는 파일입니다.\n다른 사진을 골라주세요.';
-  askDialog(msg + '\n\n확인용: ' + (err || '형식') + ' / ' + (file.type || '종류 모름') + ' / ' + (file.size / 1048576).toFixed(1) + 'MB', '확인');
+  const info = '\n\n확인용: ' + (err || '형식') + ' / ' + (file.type || '종류 모름') + ' / ' + (file.size / 1048576).toFixed(1) + 'MB';
+  if (err && !heic && pickAgain && /Android/i.test(navigator.userAgent)) {
+    if (await askDialog('이 사진을 읽지 못했습니다.\n다른 창에서 같은 사진을\n다시 골라주세요.' + info, '다른 창으로 고르기', '닫기')) pickAgain();
+    return;
+  }
+  askDialog(msg + info, '확인');
 }
 function photoSaveFailed(err) {
   console.error('사진 저장 실패', err);
@@ -3830,7 +3836,8 @@ function handleMovePhoto(event, i, source) {
   markFormDirty(); markSurveyStarted();
   const plotNo = document.getElementById('soil-plot-no')?.value || 'NOPLOT';
   const filename = plotNo + '(' + MOVE_PHOTO_SLOTS[i] + ').jpg';
-  let loc = locatePhoto(source, file);   // 찍은 순간의 위치
+  let photoOpened;
+  const loc = locatePhoto(source, new Promise(r => { photoOpened = r; }));   // 찍은 순간의 위치
 
   // 안전장치: 30초 후 강제 해제
   const _safetyTimerM = setTimeout(() => { _photoProcessing = false; }, 5000);
@@ -3870,6 +3877,7 @@ function handleMovePhoto(event, i, source) {
       tmpImg.onload = null; tmpImg.onerror = null;
       tmpImg.src = '';
       URL.revokeObjectURL(blobUrl);
+      photoOpened(file);
 
       const compressed = canvas.toDataURL('image/jpeg', 0.6);
       const base64m = compressed.split(',')[1];
@@ -3947,7 +3955,7 @@ function handleMovePhoto(event, i, source) {
       showToast('사진을 다시 읽는 중입니다...', 'info');
       const r = await rereadPhoto(file);
       if (r.blob) {
-        if (source === 'gallery') { file = r.blob; loc = { near: null, done: readExifGps(file) }; }
+        file = r.blob;
         blobUrl = URL.createObjectURL(r.blob);
         tmpImg.src = blobUrl;
         return;
@@ -3956,7 +3964,7 @@ function handleMovePhoto(event, i, source) {
     }
     clearTimeout(_safetyTimerM);
     _photoProcessing = false;
-    showPhotoReadFail(file, err);
+    showPhotoReadFail(file, err, source === 'gallery' && (() => triggerMovePhotoGallery(i, true)));
   };
   tmpImg.src = blobUrl;
 }
@@ -4477,27 +4485,28 @@ function triggerMovePhotoCamera(idx) {
   setTimeout(() => { _photoProcessing = false; }, 5000);
 }
 // 갤러리 불러오기 - 새 input 생성 방식 (capture 완전 제거)
-function triggerPhotoGallery(idx) {
+// otherWindow: 안드로이드의 새 사진 고르기 창에서 못 읽은 경우, 사진 아닌 종류를 하나 섞으면 예전 방식의 창이 열림
+function triggerPhotoGallery(idx, otherWindow) {
   const old = document.getElementById('photo-input-' + idx);
   if (!old) return;
   const parent = old.parentElement;
   const newInp = document.createElement('input');
   newInp.type = 'file';
   newInp.id = 'photo-input-' + idx;
-  newInp.accept = 'image/jpeg,image/png,image/jpg,image/webp';
+  newInp.accept = 'image/jpeg,image/png,image/jpg,image/webp' + (otherWindow ? ',application/pdf' : '');
   newInp.style.display = 'none';
   newInp.addEventListener('change', (ev) => handlePhoto(ev, idx, 'gallery'));
   parent.replaceChild(newInp, old);
   setTimeout(() => newInp.click(), 50);
 }
-function triggerMovePhotoGallery(idx) {
+function triggerMovePhotoGallery(idx, otherWindow) {
   const old = document.getElementById('photo-input-move-' + idx);
   if (!old) return;
   const parent = old.parentElement;
   const newInp = document.createElement('input');
   newInp.type = 'file';
   newInp.id = 'photo-input-move-' + idx;
-  newInp.accept = 'image/jpeg,image/png,image/jpg,image/webp';
+  newInp.accept = 'image/jpeg,image/png,image/jpg,image/webp' + (otherWindow ? ',application/pdf' : '');
   newInp.style.display = 'none';
   newInp.addEventListener('change', (ev) => handleMovePhoto(ev, idx, 'gallery'));
   parent.replaceChild(newInp, old);
@@ -4560,7 +4569,8 @@ function handlePhoto(event, idx, source) {
 
   const plotNo = document.getElementById('soil-plot-no').value || 'NOPLOT';
   const filename = plotNo + '(' + PHOTO_SLOTS[idx] + ').jpg';
-  let loc = locatePhoto(source, file);   // 찍은 순간의 위치
+  let photoOpened;
+  const loc = locatePhoto(source, new Promise(r => { photoOpened = r; }));   // 찍은 순간의 위치
   const PORTRAIT_SLOTS = ['전토심', '토양단면'];
   const isPortrait = PORTRAIT_SLOTS.includes(PHOTO_SLOTS[idx]);
 
@@ -4609,6 +4619,7 @@ function handlePhoto(event, idx, source) {
       tmpImg.onload = null; tmpImg.onerror = null;
       tmpImg.src = '';
       URL.revokeObjectURL(blobUrl);
+      photoOpened(file);
 
       const compressed = canvas.toDataURL('image/jpeg', 0.6);
       const base64 = compressed.split(',')[1];
@@ -4684,7 +4695,7 @@ function handlePhoto(event, idx, source) {
       showToast('사진을 다시 읽는 중입니다...', 'info');
       const r = await rereadPhoto(file);
       if (r.blob) {
-        if (source === 'gallery') { file = r.blob; loc = { near: null, done: readExifGps(file) }; }
+        file = r.blob;
         blobUrl = URL.createObjectURL(r.blob);
         tmpImg.src = blobUrl;
         return;
@@ -4693,7 +4704,7 @@ function handlePhoto(event, idx, source) {
     }
     clearTimeout(_safetyTimer);
     _photoProcessing = false;
-    showPhotoReadFail(file, err);
+    showPhotoReadFail(file, err, source === 'gallery' && (() => triggerPhotoGallery(idx, true)));
   };
   tmpImg.src = blobUrl;
 }
