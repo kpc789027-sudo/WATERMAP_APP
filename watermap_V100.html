@@ -1792,15 +1792,16 @@ function askDialog(msg, yesText, noText) {
 }
 
 // ====== 접속 비밀번호 ======
-// 처음 한 번 입력하면 폰이 기억함. 확인은 서버(구글시트 '접속관리')가 하며 앱 파일에는 비밀번호가 없음
+// 맞게 입력하기 전에는 앱 화면을 가림. 한 번 맞으면 폰이 기억해서 신호가 없어도 바로 열림. 확인은 서버(구글시트 '접속관리')가 하며 앱 파일에는 비밀번호가 없음
 const ACCESS_ERR = /접속 비밀번호/;
+const ACCESS_WRONG = /맞지 않습니다/;   // 서버가 '틀렸다'고 분명히 답한 경우만 이미 쓰던 폰을 잠금 (신호 문제로는 안 잠금)
 function getAccessCode() { return localStorage.getItem('access_code') || ''; }
 let _accessAsk = null;
 function _accessDialog(msg) {
   return new Promise(resolve => {
     const wrap = document.createElement('div');
     wrap.id = 'access-dialog';
-    wrap.style.cssText = 'position:fixed;inset:0;z-index:10002;background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;padding:20px;';
+    wrap.style.cssText = 'position:fixed;inset:0;z-index:10002;background:var(--green-dark);display:flex;align-items:center;justify-content:center;padding:20px;';
     // 조사 내용 입력으로 오해하지 않게 (임시저장·수정 표시 방지)
     ['input', 'change'].forEach(t => wrap.addEventListener(t, e => e.stopPropagation()));
     const box = document.createElement('div');
@@ -1815,7 +1816,7 @@ function _accessDialog(msg) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:10px;';
     const done = v => { wrap.remove(); resolve(v); };
-    [['확인', () => { const v = inp.value.trim(); if (v) done(v); else inp.focus(); }, 'var(--green)', 'white'], ['나중에', () => done(null), 'var(--gray-bg)', 'var(--text)']].forEach(([label, fn, bg, fg]) => {
+    [['확인', () => { const v = inp.value.trim(); if (v) done(v); else inp.focus(); }, 'var(--green)', 'white']].forEach(([label, fn, bg, fg]) => {
       const b = document.createElement('button');
       b.type = 'button'; b.textContent = label; b.onclick = fn;
       b.style.cssText = 'flex:1;min-height:54px;padding:12px 8px;border:none;border-radius:10px;font-size:17px;font-weight:700;cursor:pointer;background:' + bg + ';color:' + fg + ';';
@@ -1826,31 +1827,47 @@ function _accessDialog(msg) {
     document.body.appendChild(wrap);
   });
 }
-// 비밀번호를 묻고 서버에 확인. 맞으면 true, [나중에]를 누르면 false
+// 화면을 가리고 비밀번호를 물음. 서버가 맞다고 할 때까지 열리지 않음 (작성 중인 내용은 뒤에 그대로 있음)
 function askAccessCode(msg) {
   if (_accessAsk) return _accessAsk;
+  if (msg && !ACCESS_WRONG.test(msg)) { showToast('🔒 ' + msg, 'error'); return Promise.resolve(false); }   // 시트에 비밀번호가 비어 있음
+  localStorage.removeItem('access_ok');
   _accessAsk = (async () => {
     let text = (msg ? msg + '\n\n' : '') + '접속 비밀번호를 입력해주세요';
     while (true) {
       const code = await _accessDialog(text);
-      if (code === null) return false;
-      showToast('비밀번호 확인 중...', 'info');
+      const wait = _accessWaiting();
       try {
         await sendToScript(localStorage.getItem('script_url') || MASTER_SCRIPT_URL, { type: 'read', action: 'checkCode', code });
-      } catch (e) {
-        const m = (e && e.message) || '';
-        if (ACCESS_ERR.test(m)) { text = m + '\n\n접속 비밀번호를 다시 입력해주세요'; continue; }
-        // 신호가 없으면 일단 기억해 두고, 불러오기나 업로드할 때 서버가 확인
         localStorage.setItem('access_code', code);
-        showToast('비밀번호를 저장했습니다. 신호가 잡히면 확인합니다', 'info');
+        localStorage.setItem('access_ok', '1');
+        wait.remove();
+        showToast('✅ 비밀번호가 확인되었습니다', 'success');
         return true;
+      } catch (e) {
+        wait.remove();
+        const m = (e && e.message) || '';
+        if (ACCESS_WRONG.test(m)) text = '접속 비밀번호가 맞지 않습니다\n다시 입력해주세요';
+        else if (ACCESS_ERR.test(m)) text = m;
+        else if (/인증|unknown/.test(m)) text = '앱과 서버 버전이 다릅니다\n앱을 완전히 껐다가 다시 켜주세요';
+        else text = '비밀번호를 확인하지 못했습니다\n신호가 되는 곳에서 다시 눌러주세요';
       }
-      localStorage.setItem('access_code', code);
-      showToast('✅ 비밀번호가 확인되었습니다', 'success');
-      return true;
     }
   })().finally(() => { _accessAsk = null; });
   return _accessAsk;
+}
+function _accessWaiting() {
+  const w = document.createElement('div');
+  w.id = 'access-wait';
+  w.style.cssText = 'position:fixed;inset:0;z-index:10002;background:var(--green-dark);color:white;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;';
+  w.textContent = '비밀번호 확인 중...';
+  document.body.appendChild(w);
+  return w;
+}
+// 앱을 켤 때: 확인된 적 없는 폰은 잠금. 확인된 폰은 바로 열고, 신호가 있으면 비밀번호가 바뀌었는지 조용히 확인
+function startAccessCheck() {
+  if (localStorage.getItem('access_ok') !== '1') { askAccessCode(''); return; }
+  readFromScript(localStorage.getItem('script_url') || MASTER_SCRIPT_URL, 'checkCode', {}, true).catch(() => {});
 }
 
 // 화면이 다른 조사지로 바뀔 때마다 1씩 증가 — 늦게 끝난 사진 작업이 다른 조사지 화면에 끼어드는 것을 막음
@@ -2435,6 +2452,7 @@ document.addEventListener('DOMContentLoaded', () => {
   buildPhotoGrid();
   buildTreeTable();
   loadSettings();
+  startAccessCheck();   // 접속 비밀번호
   startGPS();
   setTodayDate();
   loadDefaults();
@@ -2463,7 +2481,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 이제 실패한 업로드는 저장목록의 "재업로드" 버튼을 눌러 사람이 직접 처리함.
     // 앱 시작 시 완료 목록 자동 갱신
     setTimeout(() => syncCompletedPlots(), 3000);
-  if (!getAccessCode()) setTimeout(() => { if (!getAccessCode()) askAccessCode(''); }, 500);   // 처음 한 번만
+
   });
   updateOnlineStatus();
   updateSyncBadge();
@@ -3391,9 +3409,10 @@ function readFromScript(scriptUrl, action, params, silent) {
   const send = () => sendToScript(scriptUrl, { type: 'read', action, ...(params || {}) });
   return send().catch(async function(e) {
     if (!silent && ACCESS_ERR.test((e && e.message) || '')) {
-      if (await askAccessCode(getAccessCode() ? e.message : '')) return send();
+      if (await askAccessCode(e.message)) return send();
       showToast('🔒 접속 비밀번호를 입력해야 불러올 수 있습니다', 'error');
     }
+    if (silent && ACCESS_WRONG.test((e && e.message) || '')) askAccessCode(e.message);   // 비밀번호가 바뀐 폰은 잠금
     throw e;
   }).catch(function(e) {
     if (!silent && /인증|unknown type/.test((e && e.message) || '')) showToast('❌ 앱과 서버 버전이 다릅니다. 앱을 완전히 껐다가 다시 켜주세요', 'error');
@@ -5941,7 +5960,7 @@ async function doUploadOne(id) {
   } catch (e) {
     console.warn('업로드 실패:', plotNo, e);
     if (ACCESS_ERR.test((e && e.message) || '')) {
-      askAccessCode(getAccessCode() ? e.message : '').then(ok => { if (ok) showToast('업로드를 다시 눌러주세요', 'info'); });
+      askAccessCode(e.message).then(ok => { if (ok) showToast('업로드를 다시 눌러주세요', 'info'); });
     }
     return { status: 'fail', msg: (e && e.message) || '' };
   }
