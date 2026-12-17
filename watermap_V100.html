@@ -1135,9 +1135,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         &nbsp;&nbsp;&nbsp;• <strong>현장조사(임목)</strong><br>
         &nbsp;&nbsp;&nbsp;• <strong>사진목록</strong><br>
         &nbsp;&nbsp;&nbsp;• <strong>조사팀관리</strong> ← 포인트 활성화 관리 시트<br>
-        ② 조사팀관리 시트 헤더(1행): <strong>A유역명 / B유역코드 / C조사지번호 / D X좌표 / E Y좌표 / F주소 / G조사팀 / H주차 / I제외</strong><br>
+        ② 조사팀관리 시트 헤더(1행): <strong>A유역명 / B유역코드 / C조사지번호 / D X좌표 / E Y좌표 / F주소 / G조사팀 / H주차 / I완료여부</strong><br>
         &nbsp;&nbsp;&nbsp;※ G열(조사팀)이 앱에서 고른 팀과 같은 행만 앱에 나옵니다. H열(주차)은 드라이브의 주차 폴더 이름이 됩니다<br>
-        &nbsp;&nbsp;&nbsp;※ I열은 비워 두세요. 값이 있으면 그 조사지는 앱에 나오지 않습니다. 열을 중간에 끼워 넣지 마세요<br>
+        &nbsp;&nbsp;&nbsp;※ I열에 '완료'라고 쓰면 그 조사지는 앱에 나오지 않습니다. 조사지가 모두 '완료'인 팀은 팀 목록에도 나오지 않습니다. 열을 중간에 끼워 넣지 마세요<br>
         ③ 상단 메뉴 → 확장 프로그램 → Apps Script<br>
         ④ 기존 코드를 모두 지우고 아래 코드 전체 붙여넣기 → 저장<br>
         ⑤ 배포 → <strong>배포 관리</strong> → 기존 배포의 연필(수정) → 버전: <strong>새 버전</strong> → 배포<br>
@@ -1145,7 +1145,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         <span style="color:var(--text-sub);">※ 헤더(항목명)는 첫 저장 시 자동으로 생성됩니다</span>
       </div>
       <div style="background:var(--gray-bg);border-radius:var(--radius-sm);padding:10px;font-family:monospace;font-size:11px;color:var(--text);line-height:1.7;overflow-x:auto;white-space:pre;" id="apps-script-code">// =============================================
-// 산림 현장조사 전자야장 - Apps Script (V22)
+// 산림 현장조사 전자야장 - Apps Script (V23)
 // 수정: 시트가 커져도 느려지지 않게 필요한 열만 읽음, 잠금을 풀기 전에 기록 완료,
 //       조회도 통행증 확인, 새 사진은 링크 공개 안 함(폴더를 공유받은 사람만)
 // =============================================
@@ -1485,6 +1485,11 @@ function doGet() {
 // =============================================
 // 조회 (팀 목록, 포인트 불러오기) — doPost에서 통행증 확인 후 호출됨
 // =============================================
+// 조사팀관리 한 줄이 '아직 할 조사지'인지: 조사지번호가 있고 I열(완료여부)이 '완료'가 아니면 true
+function isOpenPlot(r) {
+  return (r[2] || '').toString().trim() !== '' &amp;&amp; (r[8] || '').toString().replace(/\s/g, '') !== '완료';
+}
+
 function handleRead(ss, params) {
   const action = params.action;
 
@@ -1493,7 +1498,7 @@ function handleRead(ss, params) {
     if (!sheet) return json({ teams: [] });
     const data = sheet.getDataRange().getValues();
     const teams = [...new Set(
-      data.slice(1).map(r =&gt; (r[6] || '').toString().trim()).filter(Boolean)
+      data.slice(1).filter(isOpenPlot).map(r =&gt; (r[6] || '').toString().trim()).filter(Boolean)
     )];
     return json({ teams });
   }
@@ -1528,7 +1533,7 @@ function handleRead(ss, params) {
     }
 
     const plots = data.slice(1)
-      .filter(r =&gt; r[6] == team &amp;&amp; (r[8] || '').toString().trim() === '')
+      .filter(r =&gt; (r[6] || '').toString().trim() === team.toString().trim() &amp;&amp; isOpenPlot(r))
       .map(r =&gt; ({
         basin:     r[0],
         basinCode: r[1],
@@ -4438,11 +4443,11 @@ async function loadTeamList() {
 
     if (!data.teams || data.teams.length === 0) {
       status.style.cssText = 'display:block;font-size:13px;padding:8px 10px;border-radius:6px;background:var(--warning-bg);color:var(--warning);';
-      status.textContent = '팀 목록이 없습니다. 구글 시트 조사팀관리 G열(조사팀)에 팀명을 입력해주세요.';
-      // 드롭다운 및 캐시 초기화
+      status.textContent = '남은 조사지가 있는 팀이 없습니다. 구글 시트 조사팀관리의 G열(조사팀)과 I열(완료여부)을 확인해주세요.';
+      // 드롭다운 및 캐시 초기화 (team_code는 작성 중인 조사지의 팀 이름으로 쓰이므로 지우지 않음)
       fillTeamDropdowns([], '');
       localStorage.removeItem('cached_teams');
-      localStorage.removeItem('team_code');
+      clearFinishedTeamPlots([]);
       return;
     }
 
@@ -4452,6 +4457,7 @@ async function loadTeamList() {
 
     // 로컬에 저장 (오프라인 대비)
     localStorage.setItem('cached_teams', JSON.stringify(data.teams));
+    clearFinishedTeamPlots(data.teams);
 
     status.textContent = '✓ 팀 목록 ' + data.teams.length + '개 불러옴: ' + data.teams.join(', ');
     showToast('✓ 팀 목록 불러오기 완료', 'success');
@@ -4472,6 +4478,14 @@ async function loadTeamList() {
     btn.textContent = '🔄 팀 목록';
     btn.disabled = false;
   }
+}
+
+// 불러와 둔 팀이 모두 완료되어 팀 목록에서 빠졌으면 예전 조사지 목록을 비움 (작성 중인 내용·저장목록은 그대로)
+function clearFinishedTeamPlots(teams) {
+  const loaded = localStorage.getItem('loaded_team') || '';
+  if (!loaded || teams.includes(loaded.trim()) || !localStorage.getItem('loaded_plots')) return;
+  localStorage.setItem('loaded_plots', '[]');
+  refreshPlotsKeepCurrent([], loaded);
 }
 
 function rebuildTeamDropdown() {
@@ -4507,7 +4521,9 @@ async function loadPlotPoints() {
 
     if (!data.plots || data.plots.length === 0) {
       statusMsg.style.cssText = 'background:var(--warning-bg);border-radius:6px;padding:8px 12px;font-size:12px;color:var(--warning);';
-      statusMsg.textContent = teamCode + ' 배정 포인트가 없습니다. 조사팀관리 시트의 G열(조사팀) 값을 확인해주세요';
+      statusMsg.textContent = teamCode + ' 남은 조사지가 없습니다 (모두 완료되었거나 아직 배정 전입니다)';
+      localStorage.setItem('loaded_plots', '[]');
+      refreshPlotsKeepCurrent([], teamCode);
       return;
     }
     localStorage.setItem('loaded_plots', JSON.stringify(data.plots));
@@ -4532,6 +4548,25 @@ async function loadPlotPoints() {
       statusMsg.textContent = '불러오기 실패. 인터넷 연결 확인 필요';
     }
   }
+}
+
+// 조사지별 주차 기억 — '완료'로 목록에서 빠진 조사지를 나중에 고쳐 저장해도 주차가 비지 않게
+function rememberWeeks(plots) {
+  try {
+    const m = JSON.parse(localStorage.getItem('plot_weeks') || '{}');
+    plots.forEach(p => { if (p && typeof p === 'object' && p.week) m[p.plotNo] = p.week; });
+    localStorage.setItem('plot_weeks', JSON.stringify(m));
+  } catch (e) { console.warn('주차 기억 실패', e); }
+}
+function weekOf(plotNo) {
+  const p = window._plotMap && window._plotMap[plotNo];
+  if (p && p.week) return p.week;
+  try {
+    const w = JSON.parse(localStorage.getItem('plot_weeks') || '{}')[plotNo];
+    if (w) return w;
+    const rec = JSON.parse(localStorage.getItem('survey_records') || '[]').find(r => r.plotNo === plotNo);
+    return (rec && rec.soilRow && rec.soilRow[34]) || '';
+  } catch (e) { return ''; }
 }
 
 function applyLoadedPlots(plots, teamCode) {
@@ -4627,6 +4662,7 @@ function applyLoadedPlots(plots, teamCode) {
     if (typeof p === 'object') plotMap[p.plotNo] = p;
   });
   window._plotMap = plotMap;
+  rememberWeeks(plots);
 
   // 커스텀 드롭다운 목록 생성
   buildCustomPlotList(plots, teamCode, todoCount, total);
@@ -4991,6 +5027,9 @@ function _restoreRecordData(rec) {
   };
 
   // 조사지번호/유역명/유역코드는 onPlotSelect에서 이미 설정 — 나머지 복원
+  // 완료로 목록에서 빠진 조사지는 유역 정보가 목록에 없으므로 저장 기록에서 채움
+  if (!document.getElementById('soil-basin').value) setVal('soil-basin', s[1]);
+  if (!document.getElementById('soil-basin-code').value) setVal('soil-basin-code', s[0]);
   if (s[3]) setSurveyDate(s[3]);
   // 날씨 역변환 (숫자코드 → 한글)
   const REV_WEATHER = { 101001:'맑음', 101004:'흐림', 101005:'비' };
@@ -5283,7 +5322,7 @@ function getSoilData() {
     c(CODE.sample, g('soil-chem-10')),                                   // [31] AF열 이화학성_10cm
     c(CODE.sample, g('soil-chem-30')),                                   // [32] AG열 이화학성_30cm
     g('soil-note'),                                                    // [33] AH열 특이사항
-    (window._plotMap && window._plotMap[plotNoVal] && window._plotMap[plotNoVal].week) || ''  // [34] AI열 주차
+    weekOf(plotNoVal)  // [34] AI열 주차
   ];
 }
 
@@ -5297,7 +5336,7 @@ function getTreeRows() {
   const forestTypeRaw = ftEl ? ftEl.value : '';
   const FOREST_CODE = { '인공림':1, '천연림':2 };
   const forestType = FOREST_CODE[forestTypeRaw] !== undefined ? FOREST_CODE[forestTypeRaw] : forestTypeRaw;
-  const weekCode = (window._plotMap && window._plotMap[plotNo] && window._plotMap[plotNo].week) || '';
+  const weekCode = weekOf(plotNo);
   for (let i = 1; i <= TREE_TOTAL; i++) {
     const species = document.getElementById('tr-species-'+i)?.value || '';
     const dbh = document.getElementById('tr-dbh-'+i)?.value || '';
@@ -5700,7 +5739,7 @@ async function doUploadOne(id) {
   const scriptUrl = localStorage.getItem('script_url') || MASTER_SCRIPT_URL;
   const plotNo   = rec.plotNo;
   const teamCode = (rec.soilRow && rec.soilRow[6]) || localStorage.getItem('team_code') || '';
-  const weekCode = (rec.soilRow && rec.soilRow[34]) || (window._plotMap && window._plotMap[plotNo]?.week) || '주차미정';
+  const weekCode = (rec.soilRow && rec.soilRow[34]) || weekOf(plotNo) || '주차미정';
   const folderId = localStorage.getItem('drive_folder') || MASTER_DRIVE_FOLDER;
   _uploadingPlot = plotNo;
   const gpsCoords = coordsFromSoilRow(rec.soilRow);
